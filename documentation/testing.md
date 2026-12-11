@@ -421,7 +421,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v3
       with:
-        go-version: 1.21
+        go-version: '1.26.12'
     
     - name: Install dependencies
       run: go mod download

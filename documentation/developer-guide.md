@@ -4,7 +4,7 @@
 
 ### Pré-requisitos
 
-- **Go 1.21+**
+- **Go 1.26.12+**
 - **Git**
 - **PostgreSQL** (opcional, para produção)
 - **SQLite** (incluído, para desenvolvimento)
