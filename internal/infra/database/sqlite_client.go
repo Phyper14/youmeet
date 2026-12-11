@@ -1,44 +1,41 @@
 package database
 
 import (
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
+	"context"
+	"fmt"
+	"net/url"
+	"strings"
+
 	"youmeet/internal/adapters/repositories"
+
+	"gorm.io/driver/sqlite"
 )
 
 type SQLiteClient struct {
-	db *gorm.DB
+	gormClient
 }
 
-func NewSQLiteClient(dbPath string) (repositories.DBClient, error) {
-	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+func NewSQLiteClient(ctx context.Context, dbPath string) (repositories.DBClient, error) {
+	path, query, _ := strings.Cut(dbPath, "?")
+	params, err := url.ParseQuery(query)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse SQLite connection parameters: %w", err)
 	}
-	
-	return &SQLiteClient{db: db}, nil
-}
-
-func (s *SQLiteClient) Create(value interface{}) error {
-	return s.db.Create(value).Error
-}
-
-func (s *SQLiteClient) First(dest interface{}, conds ...interface{}) error {
-	return s.db.First(dest, conds...).Error
-}
-
-func (s *SQLiteClient) Find(dest interface{}, conds ...interface{}) error {
-	return s.db.Find(dest, conds...).Error
-}
-
-func (s *SQLiteClient) Where(query interface{}, args ...interface{}) repositories.DBClient {
-	return &SQLiteClient{db: s.db.Where(query, args...)}
-}
-
-func (s *SQLiteClient) Delete(value interface{}, conds ...interface{}) error {
-	return s.db.Delete(value, conds...).Error
-}
-
-func (s *SQLiteClient) AutoMigrate(dst ...interface{}) error {
-	return s.db.AutoMigrate(dst...)
+	params.Del("_timeout")
+	params.Set("_busy_timeout", "250")
+	client, err := openGORM(ctx, sqlite.Open(path+"?"+params.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("open SQLite client: %w", err)
+	}
+	// Keep an in-memory database alive on its original connection.
+	if path == ":memory:" || path == "file::memory:" || params.Get("mode") == "memory" {
+		pool, err := client.db.DB()
+		if err != nil {
+			return nil, fmt.Errorf("get in-memory SQLite pool: %w", err)
+		}
+		pool.SetMaxOpenConns(1)
+		pool.SetMaxIdleConns(1)
+		pool.SetConnMaxLifetime(0)
+	}
+	return &SQLiteClient{gormClient: client}, nil
 }
