@@ -393,54 +393,17 @@ test-watch:
 ```
 
 ### GitHub Actions
-```yaml
-# .github/workflows/test.yml
-name: Tests
 
-on: [push, pull_request]
+O workflow [Release checks](../.github/workflows/release-checks.yml) roda nos
+pull requests para `main`. Ele verifica o contrato OpenAPI, a compilação, os
+módulos, vulnerabilidades alcançáveis, cobertura mínima de 85% e o detector de
+corridas. Também executa o fuzzing do decodificador JSON, as verificações do
+Harness DevKit e a prontidão da imagem Docker com SQLite.
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: youmeet_test
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-    - uses: actions/checkout@v3
-    
-    - name: Set up Go
-      uses: actions/setup-go@v3
-      with:
-        go-version: '1.26.12'
-    
-    - name: Install dependencies
-      run: go mod download
-    
-    - name: Run unit tests
-      run: make test-unit
-    
-    - name: Run integration tests
-      run: make test-integration
-      env:
-        DB_TYPE: postgres
-        DATABASE_URL: postgres://postgres:postgres@localhost:5432/youmeet_test?sslmode=disable
-    
-    - name: Generate coverage report
-      run: make test-coverage
-    
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v3
-```
+Os testes de sobreposição usam dois pools de conexão em cada banco. O SQLite
+usa arquivos temporários e o PostgreSQL usa um serviço efêmero. O workflow
+repete os testes de concorrência e de agendamentos legados cinco vezes por
+banco. O teste concorrente exige HTTP 201 e 409 e um único agendamento gravado.
 
 ## Comandos de Teste
 
