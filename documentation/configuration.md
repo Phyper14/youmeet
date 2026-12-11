@@ -111,9 +111,12 @@ go test ./...
 #### Docker
 ```dockerfile
 # Dockerfile
-FROM golang:1.21-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 WORKDIR /app
-COPY . .
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
 RUN go build -o youmeet cmd/api/main.go
 
 FROM alpine:latest

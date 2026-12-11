@@ -2,7 +2,13 @@ package repositories
 
 import (
 	"context"
+	"database/sql/driver"
+	"errors"
+	"fmt"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"youmeet/internal/core/domain/auth"
+	"youmeet/internal/core/domain/service"
 	"youmeet/internal/core/domain/user"
 )
 
@@ -19,15 +25,44 @@ func (r *UserRepository) Create(ctx context.Context, u *user.User) error {
 }
 
 func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*user.User, error) {
-	var u user.User
-	err := r.db.First(&u, "id = ?", id)
-	return &u, err
+	return r.findAccount(ctx, "id = ?", id.String())
 }
 
 func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*user.User, error) {
-	var u user.User
-	err := r.db.First(&u, "email = ?", email)
-	return &u, err
+	return r.findAccount(ctx, "email = ?", email)
+}
+
+func (r *UserRepository) findAccount(ctx context.Context, predicate string, value driver.Value) (*user.User, error) {
+	var account user.User
+	if err := r.db.WithContext(ctx).First(&account, predicate, value); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, auth.ErrAccountNotFound
+		}
+		return nil, fmt.Errorf("find account: %w", err)
+	}
+	return &account, nil
+}
+
+func (r *UserRepository) CreateAccount(ctx context.Context, account auth.NewAccount) error {
+	return r.db.Transaction(ctx, func(tx DBClient) error {
+		inserted, err := tx.InsertOnConflict(&account.User, []string{"email"}, nil)
+		if err != nil {
+			return fmt.Errorf("insert account: %w", err)
+		}
+		if inserted == 0 {
+			return auth.ErrDuplicateAccount
+		}
+		switch {
+		case account.Company != nil:
+			err = NewCompanyRepository(tx).CreateCompany(ctx, account.Company)
+		case account.Professional != nil:
+			err = NewProfessionalRepository(tx).CreateProfessional(ctx, account.Professional)
+		}
+		if err != nil {
+			return fmt.Errorf("insert account profile: %w", err)
+		}
+		return nil
+	})
 }
 
 type CompanyRepository struct {
@@ -68,8 +103,13 @@ func (r *ProfessionalRepository) CreateProfessional(ctx context.Context, profess
 
 func (r *ProfessionalRepository) GetProfessionalByID(ctx context.Context, id uuid.UUID) (*user.Professional, error) {
 	var professional user.Professional
-	err := r.db.First(&professional, "id = ?", id)
-	return &professional, err
+	if err := r.db.WithContext(ctx).First(&professional, "id = ?", id); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, service.ErrOfferingNotFound
+		}
+		return nil, fmt.Errorf("read professional: %w", err)
+	}
+	return &professional, nil
 }
 
 func (r *ProfessionalRepository) GetProfessionalByUserID(ctx context.Context, userID uuid.UUID) (*user.Professional, error) {

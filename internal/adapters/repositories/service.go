@@ -2,7 +2,11 @@ package repositories
 
 import (
 	"context"
+	"errors"
+	"fmt"
+
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 	"youmeet/internal/core/domain/service"
 )
 
@@ -28,4 +32,19 @@ func (r *ServiceRepository) ListServices(ctx context.Context) ([]*service.Servic
 	var services []*service.Service
 	err := r.db.Find(&services)
 	return services, err
+}
+
+type bookableServiceRow service.BookableService
+
+func (bookableServiceRow) TableName() string { return "services" }
+
+func (r *ServiceRepository) GetBookableService(ctx context.Context, id uuid.UUID) (service.BookableService, error) {
+	var row bookableServiceRow
+	if err := r.db.WithContext(ctx).First(&row, "id = ?", id); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return service.BookableService{}, service.ErrOfferingNotFound
+		}
+		return service.BookableService{}, fmt.Errorf("read bookable service: %w", err)
+	}
+	return service.BookableService(row), nil
 }

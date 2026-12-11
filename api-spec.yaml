@@ -1,0 +1,353 @@
+openapi: 3.1.0
+info:
+  title: YouMeet API
+  version: 0.1.0
+  description: Account registration, customer authentication, and booking with an independent professional.
+servers:
+  - url: /
+tags:
+  - name: Auth
+    description: Account registration and sessions.
+  - name: Appointments
+    description: Customer availability and bookings.
+  - name: Health
+    description: Process probes.
+paths:
+  /auth/register:
+    post:
+      operationId: registerUser
+      description: Creates a client, company account, or independent professional account. JSON payloads are capped at 4 KiB.
+      summary: Register a user
+      tags: [Auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterRequest'}
+      responses:
+        '201':
+          description: Registered.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RegisterResponse'}
+        '400':
+          description: Invalid or duplicate registration, with a generic message.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegacyError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /auth/login:
+    post:
+      operationId: createSession
+      description: Checks the account password and replaces any existing session for that account. JSON payloads are capped at 4 KiB.
+      summary: Sign in and obtain a bearer session token
+      tags: [Auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginRequest'}
+      responses:
+        '200':
+          description: Signed in. This response must not be cached.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LoginResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredentials'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /professionals/{professionalId}/services/{serviceId}/availability:
+    get:
+      operationId: listAvailableSlots
+      description: Returns eligible starts for an operator-configured offering. Refresh the list after a booking conflict.
+      summary: List available starts on one UTC date for an independent professional's service
+      tags: [Appointments]
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: professionalId
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/CustomerUUID'}
+        - name: serviceId
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/CustomerUUID'}
+        - name: date
+          in: query
+          required: true
+          description: Exactly one UTC calendar date, from today through day 13 inclusive.
+          schema: {type: string, format: date, minLength: 10, maxLength: 10}
+      responses:
+        '200':
+          description: Sorted bookable starts, possibly empty. Results are advisory until booked.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Availability'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /appointments:
+    post:
+      operationId: bookAppointment
+      description: Uses the session customer and commits the appointment with exclusive claims on its occupied time. JSON payloads are capped at 4 KiB.
+      summary: Book an available slot for the authenticated customer
+      tags: [Appointments]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookAppointmentRequest'}
+      responses:
+        '201':
+          description: Appointment committed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Appointment'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/SlotUnavailable'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /appointments/{clientId}:
+    get:
+      operationId: listCustomerAppointments
+      description: Requires a session for the customer identified by the path.
+      summary: List the authenticated customer's appointments
+      tags: [Appointments]
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: clientId
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/CustomerUUID'}
+      responses:
+        '200':
+          description: Customer appointments, possibly empty. Order is unspecified.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AppointmentList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /health-check/liveness:
+    get:
+      operationId: getLiveness
+      description: Serves the existing process liveness probe.
+      summary: Return the current process liveness status
+      tags: [Health]
+      security: []
+      responses:
+        '200':
+          description: Alive.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Liveness'}
+  /health-check/readiness:
+    get:
+      operationId: getReadiness
+      description: Serves the existing readiness probe response.
+      summary: Return the current process readiness status
+      tags: [Health]
+      security: []
+      responses:
+        '200':
+          description: Ready.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Readiness'}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Opaque 43-character base64url session token from createSession. A new sign-in replaces the prior session.
+  headers:
+    NoStore:
+      description: Directs intermediaries and clients to avoid storing this response.
+      required: true
+      schema: {type: string, const: no-store}
+    Authenticate:
+      description: Bearer authentication challenge for protected endpoints.
+      required: true
+      schema: {type: string, const: Bearer}
+  schemas:
+    UUID:
+      type: string
+      format: uuid
+    CustomerUUID:
+      type: string
+      format: uuid
+      minLength: 36
+      maxLength: 36
+      pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+      not: {const: '00000000-0000-0000-0000-000000000000'}
+    UTCStart:
+      type: string
+      format: date-time
+      minLength: 20
+      maxLength: 20
+      pattern: '^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):(?:00|15|30|45):00Z$'
+    Role:
+      type: string
+      enum: [client, company, professional]
+    User:
+      type: object
+      required: [id, name, email, role]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        name: {type: string}
+        email: {type: string, description: Address accepted by the registration email validator.}
+        role: {$ref: '#/components/schemas/Role'}
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [name, email, password, role]
+      properties:
+        name: {type: string, minLength: 1}
+        email: {type: string, minLength: 1, format: idn-email, description: Address accepted by the registration email validator.}
+        password: {type: string, minLength: 6, maxLength: 72, writeOnly: true, description: At most 72 UTF-8 bytes.}
+        role: {$ref: '#/components/schemas/Role'}
+    RegisterResponse:
+      type: object
+      required: [message, user]
+      properties:
+        message: {type: string}
+        user: {$ref: '#/components/schemas/User'}
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: {type: string, minLength: 1, format: idn-email, description: Address validated with the same syntax as registration, including internationalized addresses.}
+        password:
+          type: string
+          minLength: 1
+          maxLength: 72
+          writeOnly: true
+          description: At most 72 UTF-8 bytes.
+    LoginResponse:
+      type: object
+      required: [token, user]
+      properties:
+        token: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+        user: {$ref: '#/components/schemas/User'}
+    Availability:
+      type: object
+      required: [professional_id, service_id, date, duration_minutes, start_times]
+      properties:
+        professional_id: {$ref: '#/components/schemas/CustomerUUID'}
+        service_id: {$ref: '#/components/schemas/CustomerUUID'}
+        date: {type: string, format: date}
+        duration_minutes: {type: integer, minimum: 15, maximum: 480, multipleOf: 15}
+        start_times:
+          type: array
+          maxItems: 96
+          items: {$ref: '#/components/schemas/UTCStart'}
+    BookAppointmentRequest:
+      type: object
+      additionalProperties: false
+      required: [professional_id, service_id, start_time]
+      properties:
+        professional_id: {$ref: '#/components/schemas/CustomerUUID'}
+        service_id: {$ref: '#/components/schemas/CustomerUUID'}
+        start_time: {$ref: '#/components/schemas/UTCStart'}
+    Appointment:
+      type: object
+      required: [id, client_id, professional_id, service_id, start_time, end_time, status, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        client_id: {$ref: '#/components/schemas/UUID'}
+        professional_id: {$ref: '#/components/schemas/UUID'}
+        service_id: {$ref: '#/components/schemas/UUID'}
+        start_time: {type: string, format: date-time}
+        end_time: {type: string, format: date-time}
+        status: {type: string}
+        created_at: {type: string, format: date-time}
+    AppointmentList:
+      type: array
+      items: {$ref: '#/components/schemas/Appointment'}
+    Liveness:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, const: alive}
+    Readiness:
+      type: object
+      required: [status]
+      properties:
+        status: {type: string, const: ready}
+    LegacyError:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    Error:
+      type: object
+      required: [error, message, request_id]
+      properties:
+        error:
+          type: string
+          enum: [invalid_request, unauthorized, forbidden, offering_not_found, slot_unavailable, unavailable, internal_error]
+        message: {type: string}
+        request_id: {$ref: '#/components/schemas/UUID'}
+  responses:
+    BadRequest:
+      description: Invalid request shape, value, or size.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    InvalidCredentials:
+      description: Invalid login credentials.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: Missing, invalid, or expired session.
+      headers:
+        WWW-Authenticate: {$ref: '#/components/headers/Authenticate'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: Customer role or matching customer identity required.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: No bookable service for that independent professional.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    SlotUnavailable:
+      description: Outside the configured schedule, in the past, or overlaps a booking. Refresh availability.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: Storage was temporarily unavailable or the request deadline elapsed.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Internal:
+      description: Unanticipated server failure.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}

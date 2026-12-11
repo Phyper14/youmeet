@@ -46,13 +46,14 @@ GOOS=darwin GOARCH=amd64 go build -o bin/youmeet-macos cmd/api/main.go
 ### Dockerfile
 ```dockerfile
 # Build stage
-FROM golang:1.21-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 
-COPY . .
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
 RUN CGO_ENABLED=1 GOOS=linux go build -a -installsuffix cgo -o youmeet cmd/api/main.go
 
 # Runtime stage
@@ -74,14 +75,14 @@ CMD ["./youmeet"]
 docker build -t youmeet:latest .
 
 # Run com SQLite
-docker run -p 8080:8080 \
+docker run -p 127.0.0.1:8080:8080 \
   -e DB_TYPE=sqlite \
   -e DB_PATH=/data/youmeet.db \
   -v $(pwd)/data:/data \
   youmeet:latest
 
 # Run com PostgreSQL
-docker run -p 8080:8080 \
+docker run -p 127.0.0.1:8080:8080 \
   -e DB_TYPE=postgres \
   -e DATABASE_URL="postgres://user:pass@host:5432/dbname" \
   youmeet:latest
@@ -98,7 +99,7 @@ services:
   app:
     build: .
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - DB_TYPE=sqlite
       - DB_PATH=/data/youmeet.db
