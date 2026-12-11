@@ -25,12 +25,34 @@ YouMeet é uma API RESTful que permite o gerenciamento completo de agendamentos 
 
 ## Início Rápido
 
-### Pré-requisitos
+### Opção 1: Docker (Recomendado)
 
-- Go 1.21 ou superior
+#### Pré-requisitos
+- Docker
+- Docker Compose
+
+#### Execução
+
+1. Clone o repositório:
+```bash
+git clone <repository-url>
+cd youmeet
+```
+
+2. Execute com Docker Compose:
+```bash
+docker-compose up --build
+```
+
+O servidor iniciará em `http://localhost:8080` com SQLite como banco de dados.
+
+### Opção 2: Desenvolvimento Local
+
+#### Pré-requisitos
+- Go 1.26.12 ou superior
 - Git
 
-### Instalação
+#### Instalação
 
 1. Clone o repositório:
 ```bash
@@ -43,12 +65,18 @@ cd youmeet
 go mod download
 ```
 
-3. Execute a aplicação:
+3. Configure as variáveis de ambiente:
 ```bash
-go run cmd/main.go
+cp .env.example .env
+# Edite o .env conforme necessário
 ```
 
-O servidor iniciará em `http://localhost:8080`
+4. Execute a aplicação:
+```bash
+go run cmd/api/main.go
+```
+
+O Docker Compose publica a API localmente em `http://127.0.0.1:8080`. Para acesso remoto, configure um proxy reverso com HTTPS para encaminhar as requisições à API.
 
 ## Endpoints da API
 
@@ -57,8 +85,9 @@ O servidor iniciará em `http://localhost:8080`
 - `POST /auth/login` - Fazer login
 
 ### Agendamentos
-- `POST /appointments` - Criar agendamento
-- `GET /appointments/{clientId}` - Buscar agendamentos do cliente
+- `GET /professionals/{professionalId}/services/{serviceId}/availability?date=YYYY-MM-DD` - Consultar horários UTC
+- `POST /appointments` - Reservar um horário com token de cliente
+- `GET /appointments/{clientId}` - Listar agendamentos do próprio cliente com token
 
 ## Documentação
 
@@ -110,6 +139,31 @@ youmeet/
 - Pode ser autônomo ou funcionário de empresa
 - Gerenciar disponibilidade
 - Visualizar seus agendamentos
+
+## Docker
+
+### Comandos Úteis
+
+```bash
+# Construir e executar
+docker-compose up --build
+
+# Executar em background
+docker-compose up -d
+
+# Parar os serviços
+docker-compose down
+
+# Ver logs
+docker-compose logs -f youmeet-api
+
+# Acessar o container
+docker-compose exec youmeet-api sh
+```
+
+### Persistência de Dados
+
+O banco SQLite é persistido em um volume Docker (`sqlite_data`), garantindo que os dados não sejam perdidos quando o container é reiniciado.
 
 ## Contribuindo
 
