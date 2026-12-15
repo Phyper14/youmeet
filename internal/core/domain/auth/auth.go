@@ -1,6 +1,12 @@
 package auth
 
-import "youmeet/internal/core/domain/user"
+import (
+	"time"
+
+	"github.com/google/uuid"
+
+	"youmeet/internal/core/domain/user"
+)
 
 // AuthRequest representa uma solicitação de autenticação
 type AuthRequest struct {
@@ -20,4 +26,16 @@ type RegisterRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
 	Role     string `json:"role"`
+}
+
+type NewAccount struct {
+	User         user.User
+	Company      *user.Company
+	Professional *user.Professional
+}
+
+type Session struct {
+	UserID      uuid.UUID `gorm:"type:uuid;primaryKey;not null"`
+	TokenDigest string    `gorm:"size:64;not null;uniqueIndex"`
+	ExpiresAt   time.Time `gorm:"not null"`
 }

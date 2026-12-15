@@ -1,0 +1,15 @@
+extends: ["spectral:oas"]
+rules:
+  operation-operationId: error
+  operation-summary:
+    description: Every HTTP operation must have a summary.
+    severity: error
+    given: "$.paths.*['get','put','post','delete','options','head','patch','trace']"
+    then:
+      field: summary
+      function: truthy
+  operation-tags: warn
+  oas3-valid-media-example: error
+  no-$ref-siblings: error
+  oas3-unused-component: warn
+  info-contact: off

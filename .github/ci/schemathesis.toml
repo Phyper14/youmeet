@@ -1,0 +1,18 @@
+# JSON Schema cannot represent the rolling UTC horizon, UTF-8 byte limits, or
+# application email validation. Permit only their documented rejection status
+# in these operations; response schema and all other checks still apply.
+[[operations]]
+include-operation-id = "listAvailableSlots"
+checks.positive_data_acceptance.expected-statuses = ["2XX", "3XX", 400, 401, 403, 404, 409, 429, "5XX"]
+
+[[operations]]
+include-operation-id = "bookAppointment"
+checks.positive_data_acceptance.expected-statuses = ["2XX", "3XX", 400, 401, 403, 404, 409, 429, "5XX"]
+
+[[operations]]
+include-operation-id = "createSession"
+checks.positive_data_acceptance.expected-statuses = ["2XX", "3XX", 400, 401, 403, 404, 409, 429, "5XX"]
+
+[[operations]]
+include-operation-id = "registerUser"
+checks.positive_data_acceptance.expected-statuses = ["2XX", "3XX", 400, 401, 403, 404, 409, 429, "5XX"]

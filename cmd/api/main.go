@@ -1,55 +1,140 @@
 package main
 
 import (
-	"log"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+	"youmeet/internal/adapters/handlers"
 	"youmeet/internal/adapters/handlers/appointment_handler"
 	"youmeet/internal/adapters/handlers/auth_handler"
 	"youmeet/internal/adapters/repositories"
 	"youmeet/internal/core/domain/appointment"
+	"youmeet/internal/core/domain/auth"
 	"youmeet/internal/core/domain/service"
 	"youmeet/internal/core/domain/user"
 	"youmeet/internal/core/services"
 	"youmeet/internal/infra/database"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
+// @securityDefinitions.apikey BearerAuth
+// @in header
+// @name Authorization
+// @description Send the token returned by login as Bearer <token>.
 func main() {
-	// Database connection (PostgreSQL or SQLite based on env)
-	db, err := database.NewDBClient()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	var listenerConfig net.ListenConfig
+	err := run(ctx, func(ctx context.Context) (net.Listener, error) {
+		return listenerConfig.Listen(ctx, "tcp", ":8080")
+	})
+	stop()
+	if err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("service failed", "timestamp", time.Now().UTC(), "request_id", uuid.NewString(), "error", "service_lifecycle")
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, listen func(context.Context) (net.Listener, error)) error {
+	startup, stopStartup := context.WithTimeout(ctx, 30*time.Second)
+	defer stopStartup()
+	db, err := database.NewDBClient(startup)
 	if err != nil {
-		log.Fatal("Failed to connect to database:", err)
+		return fmt.Errorf("open database: %w", err)
 	}
 
-	// Auto-migrate tables
-	err = db.AutoMigrate(
-		&user.User{},
-		&user.Company{},
-		&user.Professional{},
-		&appointment.Appointment{},
-		&appointment.Availability{},
-		&service.Service{},
-	)
-	if err != nil {
-		log.Fatal("Failed to migrate database:", err)
+	if err := migrate(db.WithContext(startup)); err != nil {
+		return errors.Join(fmt.Errorf("migrate database: %w", err), db.Close())
 	}
 
 	// Repositórios
 	userRepo := repositories.NewUserRepository(db)
-	companyRepo := repositories.NewCompanyRepository(db)
-	profRepo := repositories.NewProfessionalRepository(db)
 	appointmentRepo := repositories.NewAppointmentRepository(db)
 	serviceRepo := repositories.NewServiceRepository(db)
 
 	// Serviços
-	authService := services.NewAuthService(userRepo, companyRepo, profRepo)
-	bookingService := services.NewBookingService(appointmentRepo, serviceRepo)
+	authService := services.NewAuthService(userRepo, repositories.NewSessionRepository(db), time.Now)
+	bookingService := services.NewBookingService(appointmentRepo, serviceRepo, repositories.NewProfessionalRepository(db), repositories.NewAvailabilityRepository(db), time.Now)
 
+	listener, err := listen(startup)
+	if err != nil {
+		return errors.Join(fmt.Errorf("listen for HTTP: %w", err), db.Close())
+	}
+	stopStartup()
+	return serveHTTP(ctx, newHTTPServer(newRouter(authService, bookingService)), listener, db.Close)
+}
+
+func migrate(db repositories.DBClient) error {
+	return db.AutoMigrate(
+		&user.User{},
+		&auth.Session{},
+		&user.Company{},
+		&user.Professional{},
+		&appointment.Appointment{},
+		&appointment.Claim{},
+		&appointment.Availability{},
+		&service.Service{},
+	)
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second,
+		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second,
+	}
+}
+
+func serveHTTP(ctx context.Context, server *http.Server, listener net.Listener, closePool func() error) (err error) {
+	defer func() { err = errors.Join(err, closePool()) }()
+	result := make(chan error, 1)
+	go func() { result <- server.Serve(listener) }()
+	select {
+	case err := <-result:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("serve HTTP: %w", err)
+	case <-ctx.Done():
+		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		shutdownErr := server.Shutdown(drain)
+		if shutdownErr != nil {
+			shutdownErr = errors.Join(shutdownErr, server.Close())
+		}
+		serveErr := <-result
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			serveErr = nil
+		}
+		return errors.Join(shutdownErr, serveErr)
+	}
+}
+
+func newRouter(authService *services.AuthService, bookingService *services.BookingService) *gin.Engine {
 	// Handlers
 	authHandler := auth_handler.NewHandler(authService)
 	appointmentHandler := appointment_handler.NewHandler(bookingService)
 
-	r := gin.Default()
+	r := gin.New()
+	r.HandleMethodNotAllowed = true
+	if err := r.SetTrustedProxies(nil); err != nil {
+		panic("could not disable trusted proxies")
+	}
+	r.Use(gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, _ interface{}) {
+		c.Abort()
+		handlers.WriteError(c, "recoverRequest", http.StatusInternalServerError, "internal_error", "Unexpected server error")
+	}))
 
 	// Rotas de autenticação
 	auth := r.Group("/auth")
@@ -59,9 +144,57 @@ func main() {
 	}
 
 	// Rotas de agendamentos
-	r.POST("/appointments", appointmentHandler.BookAppointment)
-	r.GET("/appointments/:clientId", appointmentHandler.GetAppointments)
+	r.POST("/appointments", authHandler.RequireCustomer("bookAppointment"), appointmentHandler.BookAppointment)
+	r.GET("/professionals/:professionalId/services/:serviceId/availability", authHandler.RequireCustomer("listAvailableSlots"), appointmentHandler.ListAvailableSlots)
+	r.GET("/appointments/:clientId", authHandler.RequireCustomer("listCustomerAppointments"), appointmentHandler.GetAppointments)
 
-	log.Println("Server starting on :8080")
-	r.Run(":8080")
+	r.GET("/health-check/liveness", getLiveness)
+	r.GET("/health-check/readiness", getReadiness)
+	routes := r.Routes()
+	r.NoMethod(func(c *gin.Context) {
+		c.Header("Allow", allowedMethods(routes, c.Request.URL.Path))
+	})
+	return r
+}
+
+// Gin 1.9 detects unsupported methods but leaves the Allow header to the application.
+func allowedMethods(routes gin.RoutesInfo, path string) string {
+	requestParts := strings.Split(path, "/")
+	var methods []string
+	for _, route := range routes {
+		routeParts := strings.Split(route.Path, "/")
+		if slices.EqualFunc(routeParts, requestParts, func(pattern, segment string) bool {
+			return pattern == segment || strings.HasPrefix(pattern, ":") && segment != ""
+		}) {
+			methods = append(methods, route.Method)
+		}
+	}
+	slices.Sort(methods)
+	return strings.Join(slices.Compact(methods), ", ")
+}
+
+type ProbeResponse struct {
+	Status string `json:"status"`
+}
+
+// getLiveness reports process liveness.
+// @Summary Return the current process liveness status
+// @ID getLiveness
+// @Tags Health
+// @Produce json
+// @Success 200 {object} ProbeResponse
+// @Router /health-check/liveness [get]
+func getLiveness(c *gin.Context) {
+	c.JSON(http.StatusOK, ProbeResponse{Status: "alive"})
+}
+
+// getReadiness reports process readiness.
+// @Summary Return the current process readiness status
+// @ID getReadiness
+// @Tags Health
+// @Produce json
+// @Success 200 {object} ProbeResponse
+// @Router /health-check/readiness [get]
+func getReadiness(c *gin.Context) {
+	c.JSON(http.StatusOK, ProbeResponse{Status: "ready"})
 }

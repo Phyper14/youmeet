@@ -1,9 +1,7 @@
 package appointment_handler
 
-import "github.com/google/uuid"
-
 type BookAppointmentRequest struct {
-	ServiceID uuid.UUID `json:"service_id"`
-	ClientID  uuid.UUID `json:"client_id"`
-	StartTime string    `json:"start_time"`
+	ProfessionalID string `json:"professional_id" binding:"required" format:"uuid"`
+	ServiceID      string `json:"service_id" binding:"required" format:"uuid"`
+	StartTime      string `json:"start_time" binding:"required" format:"date-time"`
 }
