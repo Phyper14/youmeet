@@ -13,12 +13,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -32,6 +34,7 @@ import (
 	"youmeet/internal/adapters/handlers"
 	"youmeet/internal/adapters/handlers/appointment_handler"
 	"youmeet/internal/adapters/handlers/auth_handler"
+	"youmeet/internal/adapters/handlers/provider_handler"
 	"youmeet/internal/adapters/repositories"
 	"youmeet/internal/core/domain/appointment"
 	"youmeet/internal/core/domain/auth"
@@ -63,7 +66,7 @@ func accountTestDB(t *testing.T) repositories.DBClient {
 func accountTestRouter(db repositories.DBClient) *gin.Engine {
 	authService := services.NewAuthService(repositories.NewUserRepository(db), repositories.NewSessionRepository(db), time.Now)
 	bookingService := testBookingService(db, time.Now)
-	return newRouter(authService, bookingService)
+	return newRouter(authService, bookingService, nil)
 }
 
 func callRoute(router http.Handler, method, path, body string) *httptest.ResponseRecorder {
@@ -296,7 +299,7 @@ func TestRouter_LoginIssuesDurableSession(t *testing.T) {
 	accountRepo := repositories.NewUserRepository(db)
 	sessionRepo := repositories.NewSessionRepository(db)
 	firstService := services.NewAuthService(accountRepo, sessionRepo, func() time.Time { return now })
-	loginRouter := newRouter(firstService, nil)
+	loginRouter := newRouter(firstService, nil, nil)
 	request := `{"email":"durable@example.test","password":"` + registrationPassword + `"}`
 	response := callRoute(loginRouter, http.MethodPost, "/auth/login", request)
 	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
@@ -422,7 +425,7 @@ func TestRouter_ValidatesLoginAndRedactsFailures(t *testing.T) {
 func customerTestRouter(accountDB, sessionDB, bookingDB repositories.DBClient, now func() time.Time) *gin.Engine {
 	authService := services.NewAuthService(repositories.NewUserRepository(accountDB), repositories.NewSessionRepository(sessionDB), now)
 	bookingService := testBookingService(bookingDB, now)
-	return newRouter(authService, bookingService)
+	return newRouter(authService, bookingService, nil)
 }
 
 func callCustomerList(router http.Handler, clientID uuid.UUID, headers ...string) *httptest.ResponseRecorder {
@@ -458,7 +461,7 @@ func createCustomerFixture(t *testing.T, db repositories.DBClient, email, role s
 	return account.ID
 }
 
-func requireCustomerError(t *testing.T, response *httptest.ResponseRecorder, status int, code, challenge string) {
+func requireCustomerError(t *testing.T, response *httptest.ResponseRecorder, status int, code, challenge string) handlers.ErrorResponse {
 	t.Helper()
 	var failure handlers.ErrorResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil || response.Code != status ||
@@ -469,6 +472,7 @@ func requireCustomerError(t *testing.T, response *httptest.ResponseRecorder, sta
 	if id, err := uuid.Parse(failure.RequestID); err != nil || id == uuid.Nil {
 		t.Fatal("expected a request identifier")
 	}
+	return failure
 }
 
 // Expired, replaced, and malformed credentials must never open a customer list.
@@ -1126,7 +1130,7 @@ func TestRouter_RejectsLegacyAndInvalidBookingRequests(t *testing.T) {
 			now = time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
 			return sample
 		})
-		expiring := newRouter(authService, bookingService)
+		expiring := newRouter(authService, bookingService, nil)
 		requireCustomerError(t, sendBooking(expiring, token, valid), http.StatusConflict, "slot_unavailable", "")
 		bookingRows(t, db, 0, 0)
 	})
@@ -1194,6 +1198,570 @@ func TestRouter_HandlesBookingStorageErrors(t *testing.T) {
 				t.Fatal("expected a matching structured error with no private storage detail")
 			}
 			bookingRows(t, db, 0, 0)
+		})
+	}
+}
+
+const providerServicesPath = "/professionals/me/services"
+
+func providerTestRouter(db repositories.DBClient, now func() time.Time) *gin.Engine {
+	authService := services.NewAuthService(repositories.NewUserRepository(db), repositories.NewSessionRepository(db), now)
+	providerService := services.NewProviderService(repositories.NewProfessionalRepository(db), repositories.NewServiceRepository(db))
+	return newRouter(authService, testBookingService(db, now), providerService)
+}
+
+func createProviderProfile(t *testing.T, db repositories.DBClient, userID uuid.UUID, companyID *uuid.UUID) uuid.UUID {
+	t.Helper()
+	profile := user.Professional{ID: uuid.New(), UserID: userID, Name: "Fixture", CompanyID: companyID}
+	if err := db.WithContext(t.Context()).Create(&profile); err != nil {
+		t.Fatal(err)
+	}
+	return profile.ID
+}
+
+func providerRequest(router http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	return response
+}
+
+type providerFixtureRow struct {
+	ProfessionalIDs           *string
+	CreatedAt                 time.Time
+	ID                        uuid.UUID
+	IndependentProfessionalID *uuid.UUID
+	Name                      string
+	Description               *string
+	Price                     float64
+	Duration                  int
+}
+
+func (providerFixtureRow) TableName() string { return "services" }
+
+// Persisted service ownership applies across every page, including legacy rows.
+func TestRouter_ListsOnlyOwnedServices(t *testing.T) {
+	db := availabilityTestDB(t)
+	router := providerTestRouter(db, bookingClock)
+	const ownerEmail = "list-owner@example.test"
+	owner := createProviderProfile(t, db, createCustomerFixture(t, db, ownerEmail, "professional"), nil)
+	token := loginCustomerFixture(t, router, ownerEmail)
+	const emptyEmail = "list-empty@example.test"
+	createProviderProfile(t, db, createCustomerFixture(t, db, emptyEmail, "professional"), nil)
+	emptyToken := loginCustomerFixture(t, router, emptyEmail)
+	foreign := createProviderProfile(t, db, createCustomerFixture(t, db, "list-foreign@example.test", "professional"), nil)
+
+	insert := func(index int, profileID *uuid.UUID, description *string) uuid.UUID {
+		t.Helper()
+		id := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", index))
+		row := providerFixtureRow{ID: id, IndependentProfessionalID: profileID, Name: "Session", Description: description, Price: 12.50, Duration: 30}
+		if err := db.WithContext(t.Context()).Create(&row); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	description := "An appointment"
+	owned := []uuid.UUID{insert(2, &owner, nil)}
+	insert(3, &foreign, &description)
+	insert(5, nil, &description)
+	for index := 6; index <= 104; index += 2 {
+		owned = append(owned, insert(index, &owner, &description))
+	}
+
+	list := func(token, query string) (provider_handler.OwnedServicePage, []uuid.UUID) {
+		t.Helper()
+		got := providerRequest(router, http.MethodGet, providerServicesPath+query, token, "")
+		var page provider_handler.OwnedServicePage
+		if err := json.Unmarshal(got.Body.Bytes(), &page); err != nil || got.Code != http.StatusOK ||
+			got.Header().Get("Cache-Control") != "no-store" || page.Items == nil {
+			t.Fatalf("expected service page with no-store and an items array, got HTTP %d: %s (%v)", got.Code, got.Body, err)
+		}
+		ids := make([]uuid.UUID, 0, len(page.Items))
+		for _, item := range page.Items {
+			ids = append(ids, item.ID)
+		}
+		return page, ids
+	}
+
+	page, ids := list(token, "")
+	if !slices.Equal(ids, owned[:50]) || page.NextAfter == nil || *page.NextAfter != owned[49] {
+		t.Fatalf("expected first 50 owned service IDs and matching next cursor, got IDs %v and cursor %v", ids, page.NextAfter)
+	}
+	if first := page.Items[0]; first.ProfessionalID != owner || first.Description != "" ||
+		first.Name != "Session" || first.Price != 12.50 || first.DurationMinutes != 30 || page.Items[1].Description != description {
+		t.Fatalf("expected owned details with legacy NULL description rendered as empty, got %+v", first)
+	}
+	last, ids := list(token, "?after="+page.NextAfter.String())
+	if !slices.Equal(ids, owned[50:]) || last.NextAfter != nil {
+		t.Fatalf("expected last owned service and no next cursor, got IDs %v and cursor %v", ids, last.NextAfter)
+	}
+	continuation, ids := list(token, "?after=00000000-0000-0000-0000-000000000004")
+	if !slices.Equal(ids, owned[1:]) || continuation.NextAfter != nil {
+		t.Fatalf("expected continuation after the absent UUID, got IDs %v and cursor %v", ids, continuation.NextAfter)
+	}
+	empty, ids := list(emptyToken, "")
+	if len(ids) != 0 || empty.NextAfter != nil {
+		t.Fatalf("expected empty owned service array and no next cursor, got IDs %v and cursor %v", ids, empty.NextAfter)
+	}
+}
+
+// An owned row that cannot be represented must fail the page as a typed storage error.
+func TestRouter_RejectsUnrepresentableOwnedServicePage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		id    uuid.UUID
+		price float64
+	}{
+		{name: "infinite_price", id: uuid.New(), price: math.Inf(1)},
+		{name: "zero_id", id: uuid.Nil, price: 12.50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := availabilityTestDB(t)
+			router := providerTestRouter(db, bookingClock)
+			const email = "list-unrepresentable-owner@example.test"
+			owner := createProviderProfile(t, db, createCustomerFixture(t, db, email, "professional"), nil)
+			token := loginCustomerFixture(t, router, email)
+
+			row := providerFixtureRow{ID: tc.id, IndependentProfessionalID: &owner, Name: "Legacy", Price: tc.price, Duration: 30}
+			if err := db.WithContext(t.Context()).Create(&row); err != nil {
+				t.Fatal(err)
+			}
+			got := providerRequest(router, http.MethodGet, providerServicesPath, token, "")
+			failure := requireCustomerError(t, got, http.StatusInternalServerError, "internal_error", "")
+			if failure.Message != "Unexpected server error" {
+				t.Fatalf("expected a sanitized storage error, got %q", failure.Message)
+			}
+		})
+	}
+}
+
+type providerDenialCase struct {
+	name      string
+	token     string
+	status    int
+	code      string
+	challenge string
+}
+
+func providerDenialCases(t *testing.T, db repositories.DBClient) (*gin.Engine, []providerDenialCase) {
+	t.Helper()
+	now := bookingClock().Add(-time.Hour)
+	router := providerTestRouter(db, func() time.Time { return now })
+
+	const expiredEmail = "provider-expired@example.test"
+	createProviderProfile(t, db, createCustomerFixture(t, db, expiredEmail, "professional"), nil)
+	expired := loginCustomerFixture(t, router, expiredEmail)
+	now = bookingClock()
+
+	const replacedEmail = "provider-replaced@example.test"
+	createProviderProfile(t, db, createCustomerFixture(t, db, replacedEmail, "professional"), nil)
+	replaced := loginCustomerFixture(t, router, replacedEmail)
+	loginCustomerFixture(t, router, replacedEmail)
+
+	const customerEmail = "provider-customer@example.test"
+	createCustomerFixture(t, db, customerEmail, "client")
+	const companyEmail = "provider-company@example.test"
+	companyAccount := createCustomerFixture(t, db, companyEmail, "company")
+	company := user.Company{ID: uuid.New(), UserID: companyAccount, Name: "Fixture company"}
+	if err := db.WithContext(t.Context()).Create(&company); err != nil {
+		t.Fatal(err)
+	}
+
+	const missingEmail = "provider-missing@example.test"
+	createCustomerFixture(t, db, missingEmail, "professional")
+	const duplicateEmail = "provider-duplicate@example.test"
+	duplicate := createCustomerFixture(t, db, duplicateEmail, "professional")
+	createProviderProfile(t, db, duplicate, nil)
+	createProviderProfile(t, db, duplicate, nil)
+	const affiliatedEmail = "provider-affiliated@example.test"
+	createProviderProfile(t, db, createCustomerFixture(t, db, affiliatedEmail, "professional"), &company.ID)
+
+	return router, []providerDenialCase{
+		{"missing_session", "", http.StatusUnauthorized, "unauthorized", "Bearer"},
+		{"malformed_session", strings.Repeat("+", 43), http.StatusUnauthorized, "unauthorized", "Bearer"},
+		{"expired_session", expired, http.StatusUnauthorized, "unauthorized", "Bearer"},
+		{"replaced_session", replaced, http.StatusUnauthorized, "unauthorized", "Bearer"},
+		{"customer", loginCustomerFixture(t, router, customerEmail), http.StatusForbidden, "forbidden", ""},
+		{"company", loginCustomerFixture(t, router, companyEmail), http.StatusForbidden, "forbidden", ""},
+		{"missing_profile", loginCustomerFixture(t, router, missingEmail), http.StatusForbidden, "forbidden", ""},
+		{"duplicate_profiles", loginCustomerFixture(t, router, duplicateEmail), http.StatusForbidden, "forbidden", ""},
+		{"affiliated_profile", loginCustomerFixture(t, router, affiliatedEmail), http.StatusForbidden, "forbidden", ""},
+	}
+}
+
+// Bearer, account role, and a single independent profile are separate authorization gates.
+func TestRouter_RejectsIneligibleProviderSessions(t *testing.T) {
+	router, cases := providerDenialCases(t, availabilityTestDB(t))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := providerRequest(router, http.MethodGet, providerServicesPath, tc.token, "")
+			requireCustomerError(t, got, tc.status, tc.code, tc.challenge)
+			if strings.Contains(got.Body.String(), `"items"`) {
+				t.Fatal("denied service listing exposed items")
+			}
+		})
+	}
+}
+
+// Invalid cursors cannot broaden the service listing.
+func TestRouter_RejectsInvalidServiceCursor(t *testing.T) {
+	db := availabilityTestDB(t)
+	router := providerTestRouter(db, bookingClock)
+	const email = "provider-cursor@example.test"
+	createProviderProfile(t, db, createCustomerFixture(t, db, email, "professional"), nil)
+	token := loginCustomerFixture(t, router, email)
+	cursor := uuid.NewString()
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"unknown", "limit=1"},
+		{"repeated", "after=" + cursor + "&after=" + cursor},
+		{"blank", "after="},
+		{"malformed_uuid", "after=abc"},
+		{"malformed_encoding", "after=%ZZ"},
+		{"nil_uuid", "after=" + uuid.Nil.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := providerRequest(router, http.MethodGet, providerServicesPath+"?"+tc.query, token, "")
+			requireCustomerError(t, got, http.StatusBadRequest, "invalid_request", "")
+			if strings.Contains(got.Body.String(), `"items"`) {
+				t.Fatal("invalid cursor returned service items")
+			}
+		})
+	}
+}
+
+// A new offering belongs to the resolved profile and persists at both booking duration limits.
+func TestRouter_CreatesOwnedService(t *testing.T) {
+	db := availabilityTestDB(t)
+	router := providerTestRouter(db, bookingClock)
+	const email = "provider-create@example.test"
+	account := createCustomerFixture(t, db, email, "professional")
+	profile := createProviderProfile(t, db, account, nil)
+	token := loginCustomerFixture(t, router, email)
+	var firstID uuid.UUID
+	for _, duration := range []int{15, 480} {
+		payload := fmt.Sprintf(`{"name":"  Consultation  ","description":"","price":0,"duration_minutes":%d}`, duration)
+		got := providerRequest(router, http.MethodPost, providerServicesPath, token, payload)
+		var owned provider_handler.OwnService
+		if err := json.Unmarshal(got.Body.Bytes(), &owned); err != nil || got.Code != http.StatusCreated ||
+			got.Header().Get("Cache-Control") != "no-store" || owned.ID == uuid.Nil ||
+			owned.ProfessionalID != profile || owned.Name != "Consultation" ||
+			owned.Description != "" || owned.Price != 0 || owned.DurationMinutes != duration {
+			t.Fatalf("expected new service for profile %s at %d minutes, got HTTP %d: %s (%v)", profile, duration, got.Code, got.Body, err)
+		}
+		if owned.ID == firstID {
+			t.Fatal("distinct services must have distinct IDs")
+		}
+		firstID = owned.ID
+
+		var stored providerFixtureRow
+		if err := db.WithContext(t.Context()).Where("id = ?", owned.ID).First(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.IndependentProfessionalID == nil || *stored.IndependentProfessionalID != profile ||
+			stored.Name != "Consultation" || stored.Description == nil || *stored.Description != "" ||
+			stored.Price != 0 || stored.Duration != duration || stored.CreatedAt.IsZero() {
+			t.Fatalf("expected durable service details and creation timestamp for profile %s, got %+v", profile, stored)
+		}
+	}
+}
+
+// Authentication, strict body parsing, and input caps prevent unauthorized or invalid service creation.
+func TestRouter_RejectsInvalidOwnedServiceCreation(t *testing.T) {
+	db := availabilityTestDB(t)
+	router, cases := providerDenialCases(t, db)
+	const valid = `{"name":"Session","description":"Details","price":15,"duration_minutes":15}`
+	checkCount := func(want int) {
+		t.Helper()
+		var rows []providerFixtureRow
+		if err := db.WithContext(t.Context()).Find(&rows); err != nil || len(rows) != want {
+			t.Fatalf("expected %d persisted service rows, got %d (%v)", want, len(rows), err)
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := providerRequest(router, http.MethodPost, providerServicesPath, tc.token, valid)
+			requireCustomerError(t, got, tc.status, tc.code, tc.challenge)
+			checkCount(0)
+		})
+	}
+
+	const email = "provider-invalid-create@example.test"
+	createProviderProfile(t, db, createCustomerFixture(t, db, email, "professional"), nil)
+	token := loginCustomerFixture(t, router, email)
+	var invalid = []struct {
+		name string
+		body string
+	}{
+		{"missing_name", strings.Replace(valid, `"name":"Session",`, "", 1)},
+		{"missing_description", strings.Replace(valid, `"description":"Details",`, "", 1)},
+		{"missing_price", strings.Replace(valid, `"price":15,`, "", 1)},
+		{"missing_duration", strings.Replace(valid, `,"duration_minutes":15`, "", 1)},
+		{"null_name", strings.Replace(valid, `"Session"`, "null", 1)},
+		{"null_description", strings.Replace(valid, `"Details"`, "null", 1)},
+		{"null_price", strings.Replace(valid, `"price":15`, `"price":null`, 1)},
+		{"null_duration", strings.Replace(valid, `"duration_minutes":15`, `"duration_minutes":null`, 1)},
+		{"unknown", `{"extra":0,` + valid[1:]},
+		{"duplicate", `{"name":"Repeated",` + valid[1:]},
+		{"owner", `{"professional_id":"` + uuid.NewString() + `",` + valid[1:]},
+		{"legacy_owner", `{"independent_professional_id":"` + uuid.NewString() + `",` + valid[1:]},
+		{"legacy_array", `{"professional_ids":[],` + valid[1:]},
+		{"invalid_utf8", strings.Replace(valid, "Session", "\xff", 1)},
+		{"trailing_json", valid + " {}"},
+		{"invalid_syntax", valid[:len(valid)-1]},
+		{"name_scalar", strings.Replace(valid, `"Session"`, "1", 1)},
+		{"description_scalar", strings.Replace(valid, `"Details"`, "false", 1)},
+		{"price_scalar", strings.Replace(valid, `"price":15`, `"price":"15"`, 1)},
+		{"negative_price", strings.Replace(valid, `"price":15`, `"price":-0.01`, 1)},
+		{"above_price_maximum", strings.Replace(valid, `"price":15`, `"price":1000000.01`, 1)},
+		{"non_finite_price", strings.Replace(valid, `"price":15`, `"price":1e1000`, 1)},
+		{"duration_scalar", strings.Replace(valid, `"duration_minutes":15`, `"duration_minutes":"15"`, 1)},
+		{"below_minimum_duration", strings.Replace(valid, `"duration_minutes":15`, `"duration_minutes":0`, 1)},
+		{"above_maximum_duration", strings.Replace(valid, `"duration_minutes":15`, `"duration_minutes":495`, 1)},
+		{"off_grid_duration", strings.Replace(valid, `"duration_minutes":15`, `"duration_minutes":16`, 1)},
+		{"fractional_duration_literal", strings.Replace(valid, `"duration_minutes":15`, `"duration_minutes":15.0`, 1)},
+		{"exponent_duration_literal", strings.Replace(valid, `"duration_minutes":15`, `"duration_minutes":1.5e1`, 1)},
+		{"overlong_name", strings.Replace(valid, "Session", strings.Repeat("あ", 121), 1)},
+		{"overlong_description", strings.Replace(valid, "Details", strings.Repeat("あ", 501), 1)},
+		{"blank_name", strings.Replace(valid, "Session", "  ", 1)},
+		{"nul_name", strings.Replace(valid, "Session", `a\u0000b`, 1)},
+		{"nul_description", strings.Replace(valid, "Details", `a\u0000b`, 1)},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			got := providerRequest(router, http.MethodPost, providerServicesPath, token, tc.body)
+			requireCustomerError(t, got, http.StatusBadRequest, "invalid_request", "")
+			checkCount(0)
+		})
+	}
+
+	padded := valid + strings.Repeat(" ", 4096-len(valid))
+	got := providerRequest(router, http.MethodPost, providerServicesPath, token, padded)
+	if got.Code != http.StatusCreated {
+		t.Fatalf("expected the 4096-byte body to create a service, got HTTP %d: %s", got.Code, got.Body)
+	}
+	checkCount(1)
+	got = providerRequest(router, http.MethodPost, providerServicesPath, token, padded+" ")
+	requireCustomerError(t, got, http.StatusBadRequest, "invalid_request", "")
+	checkCount(1)
+}
+
+func insertProviderDetailsFixture(t *testing.T, db repositories.DBClient, owner *uuid.UUID) providerFixtureRow {
+	t.Helper()
+	oldDescription := "Original details"
+	legacyIDs := "{" + uuid.NewString() + "}"
+	row := providerFixtureRow{
+		ID: uuid.New(), IndependentProfessionalID: owner, Name: "Original",
+		Description: &oldDescription, Price: 29.50, Duration: 45, ProfessionalIDs: &legacyIDs,
+		CreatedAt: bookingClock(),
+	}
+	if err := db.WithContext(t.Context()).Create(&row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func requireServiceRow(t *testing.T, db repositories.DBClient, want providerFixtureRow) {
+	t.Helper()
+	var stored providerFixtureRow
+	err := db.WithContext(t.Context()).Where("id = ?", want.ID).First(&stored)
+	if err != nil || !reflect.DeepEqual(stored, want) {
+		t.Fatalf("stored service does not match expected details, got %+v want %+v (%v)", stored, want, err)
+	}
+}
+
+func serviceDetailsPath(id uuid.UUID) string {
+	return providerServicesPath + "/" + id.String() + "/details"
+}
+
+// A details replacement can change only owned customer-facing service metadata.
+func TestRouter_ReplacesOnlyOwnedServiceDetails(t *testing.T) {
+	db := availabilityTestDB(t)
+	router, cases := providerDenialCases(t, db)
+	const email = "provider-replace@example.test"
+	profile := createProviderProfile(t, db, createCustomerFixture(t, db, email, "professional"), nil)
+	token := loginCustomerFixture(t, router, email)
+	owned := insertProviderDetailsFixture(t, db, &profile)
+	path := serviceDetailsPath(owned.ID)
+	const valid = `{"name":"  New title  ","description":"","price":0}`
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := providerRequest(router, http.MethodPut, path, tc.token, valid)
+			requireCustomerError(t, got, tc.status, tc.code, tc.challenge)
+			requireServiceRow(t, db, owned)
+		})
+	}
+
+	foreignProfile := createProviderProfile(t, db, createCustomerFixture(t, db, "provider-foreign-details@example.test", "professional"), nil)
+	foreign := insertProviderDetailsFixture(t, db, &foreignProfile)
+	unowned := insertProviderDetailsFixture(t, db, nil)
+	missing := providerRequest(router, http.MethodPut, serviceDetailsPath(uuid.New()), token, valid)
+	missingError := requireCustomerError(t, missing, http.StatusNotFound, "offering_not_found", "")
+	for _, id := range []uuid.UUID{foreign.ID, unowned.ID} {
+		got := providerRequest(router, http.MethodPut, serviceDetailsPath(id), token, valid)
+		existingError := requireCustomerError(t, got, http.StatusNotFound, "offering_not_found", "")
+		if existingError.Message != missingError.Message {
+			t.Fatalf("expected the same 404 message for inaccessible and missing services, got %q and %q", existingError.Message, missingError.Message)
+		}
+	}
+	requireServiceRow(t, db, foreign)
+	requireServiceRow(t, db, unowned)
+
+	for _, invalidPath := range []string{providerServicesPath + "/bad/details", serviceDetailsPath(uuid.Nil)} {
+		got := providerRequest(router, http.MethodPut, invalidPath, token, valid)
+		requireCustomerError(t, got, http.StatusBadRequest, "invalid_request", "")
+	}
+	const boundary = `{"name":"Boundary title","description":"","price":0}`
+	padded := boundary + strings.Repeat(" ", 4096-len(boundary))
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing_name", `{"description":"","price":0}`},
+		{"missing_description", `{"name":"Title","price":0}`},
+		{"missing_price", `{"name":"Title","description":""}`},
+		{"null_name", `{"name":null,"description":"","price":0}`},
+		{"null_description", `{"name":"Title","description":null,"price":0}`},
+		{"null_price", `{"name":"Title","description":"","price":null}`},
+		{"duplicate", `{"price":5,` + valid[1:]},
+		{"unknown", `{"extra":0,` + valid[1:]},
+		{"owner", `{"professional_id":"` + foreignProfile.String() + `",` + valid[1:]},
+		{"legacy_owner", `{"independent_professional_id":"` + foreignProfile.String() + `",` + valid[1:]},
+		{"legacy_array", `{"professional_ids":[],` + valid[1:]},
+		{"duration", `{"duration_minutes":15,` + valid[1:]},
+		{"invalid_utf8", strings.Replace(valid, "New title", "\xff", 1)},
+		{"trailing_json", valid + " {}"},
+		{"oversized", padded + " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := providerRequest(router, http.MethodPut, path, token, tc.body)
+			requireCustomerError(t, got, http.StatusBadRequest, "invalid_request", "")
+			requireServiceRow(t, db, owned)
+		})
+	}
+
+	want := owned
+	empty := ""
+	want.Description, want.Price = &empty, 0
+	for _, tc := range []struct {
+		body string
+		name string
+	}{
+		{valid, "New title"},
+		{valid, "New title"},
+		{padded, "Boundary title"},
+	} {
+		want.Name = tc.name
+		got := providerRequest(router, http.MethodPut, path, token, tc.body)
+		var details provider_handler.OwnService
+		if err := json.Unmarshal(got.Body.Bytes(), &details); err != nil || got.Code != http.StatusOK ||
+			got.Header().Get("Cache-Control") != "no-store" || details.ID != owned.ID ||
+			details.ProfessionalID != profile || details.Name != want.Name ||
+			details.Description != "" || details.Price != 0 || details.DurationMinutes != want.Duration {
+			t.Fatalf("expected updated details for the same offering and no-store, got HTTP %d: %s (%v)", got.Code, got.Body, err)
+		}
+		requireServiceRow(t, db, want)
+	}
+}
+
+type providerStorageFailure struct {
+	repositories.DBClient
+	attempts    *int
+	affected    *int64
+	beforeWrite error
+	readBack    error
+}
+
+func (f providerStorageFailure) Transaction(ctx context.Context, run func(repositories.DBClient) error) error {
+	return f.DBClient.Transaction(ctx, func(tx repositories.DBClient) error {
+		*f.attempts++
+		if f.beforeWrite != nil {
+			return f.beforeWrite
+		}
+		injected := f
+		injected.DBClient = tx
+		return run(injected)
+	})
+}
+
+func (f providerStorageFailure) Where(query any, args ...any) repositories.DBClient {
+	f.DBClient = f.DBClient.Where(query, args...)
+	return f
+}
+
+func (f providerStorageFailure) SelectColumns(columns []string) repositories.DBClient {
+	f.DBClient = f.DBClient.SelectColumns(columns)
+	return f
+}
+
+func (f providerStorageFailure) UpdateFields(model any, fields map[string]any) (int64, error) {
+	affected, err := f.DBClient.UpdateFields(model, fields)
+	*f.affected += affected
+	return affected, err
+}
+
+func (f providerStorageFailure) First(dest any, conditions ...any) error {
+	if f.readBack != nil {
+		return f.readBack
+	}
+	return f.DBClient.First(dest, conditions...)
+}
+
+// Storage failures must be sanitized, unretried, and leave the previous details durable.
+func TestRouter_MapsProviderStorageFailures(t *testing.T) {
+	db := availabilityTestDB(t)
+	const email = "provider-storage-failure@example.test"
+	profile := createProviderProfile(t, db, createCustomerFixture(t, db, email, "professional"), nil)
+	owned := insertProviderDetailsFixture(t, db, &profile)
+	authService := services.NewAuthService(repositories.NewUserRepository(db), repositories.NewSessionRepository(db), bookingClock)
+	token := loginCustomerFixture(t, providerTestRouter(db, bookingClock), email)
+	const private = "private SQL and service details"
+	previousLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	for _, tc := range []struct {
+		name        string
+		beforeWrite error
+		readBack    error
+		status      int
+		code        string
+		affected    int64
+	}{
+		{"before_update", fmt.Errorf("%s: %w", private, context.DeadlineExceeded), nil, http.StatusServiceUnavailable, "unavailable", 0},
+		{"read_back", nil, errors.New(private), http.StatusInternalServerError, "internal_error", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			var attempts int
+			var affected int64
+			failure := providerStorageFailure{DBClient: db, attempts: &attempts, affected: &affected, beforeWrite: tc.beforeWrite, readBack: tc.readBack}
+			providerService := services.NewProviderService(repositories.NewProfessionalRepository(db), repositories.NewServiceRepository(failure))
+			router := newRouter(authService, testBookingService(db, bookingClock), providerService)
+			const replacement = `{"name":"Updated","description":"Updated details","price":0}`
+			got := providerRequest(router, http.MethodPut, serviceDetailsPath(owned.ID), token, replacement)
+			requireCustomerError(t, got, tc.status, tc.code, "")
+			var response handlers.ErrorResponse
+			if err := json.Unmarshal(got.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(logs.String(), response.RequestID) || strings.Count(logs.String(), "request failed") != 1 ||
+				strings.Contains(logs.String(), private) || strings.Contains(got.Body.String(), private) {
+				t.Fatal("storage failure should emit a single correlated log without private data")
+			}
+			if attempts != 1 || affected != tc.affected {
+				t.Fatalf("expected one transaction callback and %d rows changed inside it, got %d callbacks and %d rows", tc.affected, attempts, affected)
+			}
+			requireServiceRow(t, db, owned)
 		})
 	}
 }

@@ -120,14 +120,32 @@ func (h *Handler) Login(c *gin.Context) {
 	}
 }
 
-type customerContextKey struct{}
+type accountContextKey uint8
+
+const (
+	customerContextKey accountContextKey = iota
+	professionalContextKey
+)
 
 func CustomerID(ctx context.Context) (uuid.UUID, bool) {
-	id, ok := ctx.Value(customerContextKey{}).(uuid.UUID)
+	id, ok := ctx.Value(customerContextKey).(uuid.UUID)
+	return id, ok
+}
+
+func ProfessionalUserID(ctx context.Context) (uuid.UUID, bool) {
+	id, ok := ctx.Value(professionalContextKey).(uuid.UUID)
 	return id, ok
 }
 
 func (h *Handler) RequireCustomer(operation string) gin.HandlerFunc {
+	return h.requireRole(operation, "client", "Customer access required", customerContextKey)
+}
+
+func (h *Handler) RequireProfessional(operation string) gin.HandlerFunc {
+	return h.requireRole(operation, "professional", "Independent professional access required", professionalContextKey)
+}
+
+func (h *Handler) requireRole(operation, role, forbiddenMessage string, key accountContextKey) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		headers := c.Request.Header.Values("Authorization")
 		if len(headers) != 1 {
@@ -151,12 +169,12 @@ func (h *Handler) RequireCustomer(operation string) gin.HandlerFunc {
 			handlers.WriteStorageError(c, operation, err)
 			return
 		}
-		if account.Role != "client" {
+		if account.Role != role {
 			c.Abort()
-			handlers.WriteError(c, operation, http.StatusForbidden, "forbidden", "Customer access required")
+			handlers.WriteError(c, operation, http.StatusForbidden, "forbidden", forbiddenMessage)
 			return
 		}
-		c.Request = c.Request.WithContext(context.WithValue(ctx, customerContextKey{}, account.ID))
+		c.Request = c.Request.WithContext(context.WithValue(ctx, key, account.ID))
 		c.Next()
 	}
 }
