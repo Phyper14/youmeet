@@ -1086,6 +1086,7 @@ func TestRouter_RejectsLegacyAndInvalidBookingRequests(t *testing.T) {
 	pro, svc := createAvailabilityOffering(t, db, nil, 30)
 	bookingHours(t, db, pro, "07:00", "10:00")
 	valid := bookingBody(pro, svc, "2026-12-07T09:00:00Z")
+	wrongProvider := uuid.New()
 	const oversizedBodyLength = 4097
 	tests := []struct {
 		name, token, body, code, challenge string
@@ -1099,7 +1100,8 @@ func TestRouter_RejectsLegacyAndInvalidBookingRequests(t *testing.T) {
 		{"not a time", token, bookingBody(pro, svc, "bad"), "invalid_request", "", 400},
 		{"past within day", token, bookingBody(pro, svc, "2026-12-07T07:30:00Z"), "slot_unavailable", "", 409},
 		{"past date", token, bookingBody(pro, svc, "2026-12-06T09:00:00Z"), "invalid_request", "", 400},
-		{"wrong provider", token, bookingBody(uuid.New(), svc, "2026-12-07T09:00:00Z"), "offering_not_found", "", 404},
+		{"off grid before offering lookup", token, bookingBody(wrongProvider, svc, "2026-12-07T09:01:00Z"), "invalid_request", "", 400},
+		{"wrong provider", token, bookingBody(wrongProvider, svc, "2026-12-07T09:00:00Z"), "offering_not_found", "", 404},
 		{"end after hours", token, bookingBody(pro, svc, "2026-12-07T09:45:00Z"), "slot_unavailable", "", 409},
 		{"oversized", token, valid + strings.Repeat(" ", oversizedBodyLength-len(valid)), "invalid_request", "", 400},
 		{"duplicate key", token, valid[:len(valid)-1] + `,"start_time":"2026-12-07T09:15:00Z"}`, "invalid_request", "", 400},
