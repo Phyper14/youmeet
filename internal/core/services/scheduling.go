@@ -43,7 +43,7 @@ func (s *BookingService) loadSchedule(ctx context.Context, professionalID, servi
 		return bookableSchedule{}, fmt.Errorf("find service for booking: %w", err)
 	}
 	if offering.IndependentProfessionalID == nil || *offering.IndependentProfessionalID != professionalID ||
-		offering.Duration < 15 || offering.Duration > 480 || offering.Duration%15 != 0 {
+		offering.Duration < 15 || offering.Duration > 480 || offering.Duration%int(bookingGrid/time.Minute) != 0 {
 		return bookableSchedule{}, service.ErrOfferingNotFound
 	}
 	professional, err := s.professionalRepo.GetProfessionalByID(ctx, professionalID)
@@ -101,8 +101,13 @@ func workingTime(day time.Time, raw string, allowMidnightEnd bool) (time.Time, e
 	return day.Add(time.Duration(parsed.Hour())*time.Hour + time.Duration(parsed.Minute())*time.Minute), nil
 }
 
+// IsBookingGridStart reports whether start is aligned to the booking grid.
+func IsBookingGridStart(start time.Time) bool {
+	return start.Equal(start.Truncate(bookingGrid))
+}
+
 func (schedule bookableSchedule) allows(start, now time.Time) bool {
-	if !start.After(now) || !start.Equal(start.Truncate(bookingGrid)) {
+	if !start.After(now) || !IsBookingGridStart(start) {
 		return false
 	}
 	end := start.Add(schedule.duration)

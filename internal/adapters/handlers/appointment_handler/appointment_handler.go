@@ -61,7 +61,7 @@ func (h *Handler) BookAppointment(c *gin.Context) {
 	serviceID, validService := pathID(req.ServiceID)
 	const utcLayout = "2006-01-02T15:04:00Z"
 	start, err := time.Parse(utcLayout, req.StartTime)
-	if !validProfessional || !validService || err != nil || start.Format(utcLayout) != req.StartTime || start.Minute()%15 != 0 {
+	if !validProfessional || !validService || err != nil || start.Format(utcLayout) != req.StartTime || !services.IsBookingGridStart(start) {
 		handlers.WriteError(c, operation, http.StatusBadRequest, "invalid_request", "Invalid booking")
 		return
 	}

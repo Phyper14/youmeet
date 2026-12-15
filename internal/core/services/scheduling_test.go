@@ -55,6 +55,31 @@ func (r configuredHours) GetByProfessional(context.Context, uuid.UUID) ([]*appoi
 	return r.rows, nil
 }
 
+// The shared grid must reject off-grid and fractional starts.
+func TestIsBookingGridStart_PreservesQuarterHourAlignment(t *testing.T) {
+	tests := []struct {
+		name string
+		give time.Time
+		want bool
+	}{
+		{"on the hour", time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC), true},
+		{"quarter past", time.Date(2026, 12, 7, 9, 15, 0, 0, time.UTC), true},
+		{"half past", time.Date(2026, 12, 7, 9, 30, 0, 0, time.UTC), true},
+		{"quarter to", time.Date(2026, 12, 7, 9, 45, 0, 0, time.UTC), true},
+		{"off-grid minute", time.Date(2026, 12, 7, 9, 1, 0, 0, time.UTC), false},
+		{"off-grid second", time.Date(2026, 12, 7, 9, 15, 1, 0, time.UTC), false},
+		{"off-grid nanosecond", time.Date(2026, 12, 7, 9, 15, 0, 1, time.UTC), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsBookingGridStart(tt.give); got != tt.want {
+				t.Errorf("IsBookingGridStart(%s) = %t, want %t", tt.give.Format(time.RFC3339Nano), got, tt.want)
+			}
+		})
+	}
+}
+
 // UTC windows and half-open intervals determine exactly which starts a customer can select.
 func TestBookingService_EnumeratesWorkingStarts(t *testing.T) {
 	now := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
