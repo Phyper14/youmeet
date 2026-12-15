@@ -1064,8 +1064,13 @@ func TestRouter_BooksAndListsOwnedAppointment(t *testing.T) {
 	}
 	mine := callCustomerList(router, customer, "Bearer "+token)
 	var listed []appointment.Appointment
-	if err := json.Unmarshal(mine.Body.Bytes(), &listed); err != nil || mine.Code != 200 || len(listed) != 1 || listed[0].ID != booked.ID {
+	if err := json.Unmarshal(mine.Body.Bytes(), &listed); err != nil || mine.Code != 200 || len(listed) != 1 {
 		t.Fatalf("expected the new appointment in the owner list, got %d %s", mine.Code, mine.Body)
+	}
+	persisted := listed[0]
+	if persisted.ID != booked.ID || persisted.ClientID != customer || persisted.ProfessionalID != pro || persisted.ServiceID != svc ||
+		!persisted.StartTime.Equal(chosen) || !persisted.EndTime.Equal(chosen.Add(30*time.Minute)) {
+		t.Fatalf("expected persisted booking identifiers and times in the owner list, got %+v", persisted)
 	}
 	remaining := requestAvailability(router, path, token)
 	if err := json.Unmarshal(remaining.Body.Bytes(), &open); err != nil || remaining.Code != 200 ||

@@ -66,7 +66,12 @@ func (h *Handler) BookAppointment(c *gin.Context) {
 		return
 	}
 
-	booked, err := h.bookingService.BookAppointment(ctx, customerID, professionalID, serviceID, start)
+	booked, err := h.bookingService.BookAppointment(ctx, services.BookAppointmentInput{
+		ClientID:       customerID,
+		ProfessionalID: professionalID,
+		ServiceID:      serviceID,
+		Start:          start,
+	})
 	switch {
 	case errors.Is(err, services.ErrBookingDateRange):
 		handlers.WriteError(c, operation, http.StatusBadRequest, "invalid_request", "Date outside booking horizon")
