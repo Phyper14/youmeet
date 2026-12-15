@@ -12,6 +12,9 @@ type DBClient interface {
 	Create(value interface{}) error
 	First(dest interface{}, conds ...interface{}) error
 	Find(dest interface{}, conds ...interface{}) error
+	FindIDPage(dest any, limit int) error
+	SelectColumns(columns []string) DBClient
+	UpdateFields(model any, fields map[string]any) (int64, error)
 	Where(query interface{}, args ...interface{}) DBClient
 	Delete(value interface{}, conds ...interface{}) error
 	AutoMigrate(dst ...interface{}) error
