@@ -37,13 +37,17 @@ func bookingDate(date, now time.Time) (time.Time, error) {
 	return day, nil
 }
 
+func validOfferingDuration(duration int) bool {
+	return duration >= 15 && duration <= 480 && duration%int(bookingGrid/time.Minute) == 0
+}
+
 func (s *BookingService) loadSchedule(ctx context.Context, professionalID, serviceID uuid.UUID, day time.Time) (bookableSchedule, error) {
 	offering, err := s.serviceRepo.GetBookableService(ctx, serviceID)
 	if err != nil {
 		return bookableSchedule{}, fmt.Errorf("find service for booking: %w", err)
 	}
 	if offering.IndependentProfessionalID == nil || *offering.IndependentProfessionalID != professionalID ||
-		offering.Duration < 15 || offering.Duration > 480 || offering.Duration%int(bookingGrid/time.Minute) != 0 {
+		!validOfferingDuration(offering.Duration) {
 		return bookableSchedule{}, service.ErrOfferingNotFound
 	}
 	professional, err := s.professionalRepo.GetProfessionalByID(ctx, professionalID)

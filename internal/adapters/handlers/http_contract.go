@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -62,6 +63,11 @@ func DecodeJSON(c *gin.Context, dst interface{}, fields ...string) error {
 		return err
 	}
 	return binding.Validator.ValidateStruct(dst)
+}
+
+func ParseUUID(raw string) (uuid.UUID, bool) {
+	id, err := uuid.Parse(raw)
+	return id, err == nil && id != uuid.Nil && strings.EqualFold(raw, id.String())
 }
 
 func WriteError(c *gin.Context, operation string, status int, code, message string) {

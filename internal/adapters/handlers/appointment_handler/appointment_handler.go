@@ -3,7 +3,6 @@ package appointment_handler
 import (
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 	"youmeet/internal/adapters/handlers"
 	"youmeet/internal/adapters/handlers/auth_handler"
@@ -57,8 +56,8 @@ func (h *Handler) BookAppointment(c *gin.Context) {
 		return
 	}
 
-	professionalID, validProfessional := pathID(req.ProfessionalID)
-	serviceID, validService := pathID(req.ServiceID)
+	professionalID, validProfessional := handlers.ParseUUID(req.ProfessionalID)
+	serviceID, validService := handlers.ParseUUID(req.ServiceID)
 	const utcLayout = "2006-01-02T15:04:00Z"
 	start, err := time.Parse(utcLayout, req.StartTime)
 	if !validProfessional || !validService || err != nil || start.Format(utcLayout) != req.StartTime || !services.IsBookingGridStart(start) {
@@ -104,7 +103,7 @@ func (h *Handler) BookAppointment(c *gin.Context) {
 // @Router /appointments/{clientId} [get]
 func (h *Handler) GetAppointments(c *gin.Context) {
 	const operation = "listCustomerAppointments"
-	clientID, ok := pathID(c.Param("clientId"))
+	clientID, ok := handlers.ParseUUID(c.Param("clientId"))
 	if !ok {
 		handlers.WriteError(c, operation, http.StatusBadRequest, "invalid_request", "Invalid customer ID")
 		return
@@ -157,8 +156,8 @@ type AvailableSlotsResponse struct {
 // @Router /professionals/{professionalId}/services/{serviceId}/availability [get]
 func (h *Handler) ListAvailableSlots(c *gin.Context) {
 	const operation = "listAvailableSlots"
-	professionalID, validProfessional := pathID(c.Param("professionalId"))
-	serviceID, validService := pathID(c.Param("serviceId"))
+	professionalID, validProfessional := handlers.ParseUUID(c.Param("professionalId"))
+	serviceID, validService := handlers.ParseUUID(c.Param("serviceId"))
 	dates, _ := c.GetQueryArray("date")
 	if !validProfessional || !validService || len(dates) != 1 {
 		handlers.WriteError(c, operation, http.StatusBadRequest, "invalid_request", "Invalid offering or date")
@@ -184,9 +183,4 @@ func (h *Handler) ListAvailableSlots(c *gin.Context) {
 			Date: slots.Date.Format(time.DateOnly), DurationMinutes: slots.DurationMinutes, StartTimes: slots.StartTimes,
 		})
 	}
-}
-
-func pathID(raw string) (uuid.UUID, bool) {
-	id, err := uuid.Parse(raw)
-	return id, err == nil && id != uuid.Nil && strings.EqualFold(raw, id.String())
 }
