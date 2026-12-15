@@ -117,9 +117,9 @@ jobs:
         run: |
           report="$RUNNER_TEMP/overlap.log"
           go test -mod=readonly -race -tags=integration -count=5 -v \
-            -run '^TestRouter_(PreventsOverlappingBookings|RejectsLegacyAppointmentOverlap)$' ./cmd/api |
+            -run '^TestRouter_(PreventsOverlappingBookings|RejectsLegacyAppointmentOverlap|ProviderServiceLifecycleOnBothDatabases)$' ./cmd/api |
             tee "$report"
-          for booking_test in PreventsOverlappingBookings RejectsLegacyAppointmentOverlap; do
+          for booking_test in PreventsOverlappingBookings RejectsLegacyAppointmentOverlap ProviderServiceLifecycleOnBothDatabases; do
             for engine in sqlite postgres; do
               test "$(grep -Fc -- "--- PASS: TestRouter_$booking_test/$engine " "$report")" -eq 5
             done
@@ -148,6 +148,9 @@ jobs:
           python3 "$verify/tautology-scan.py" --diff "$PR_BASE_SHA"
           bash "$verify/spec-coverage.sh" "$plan" "${test_files[@]}"
           bash "$verify/falsification.sh" docs/plans/first-booking/evidence.md "$plan"
+          provider_plan=docs/plans/provider-service-management/plan.md
+          bash "$verify/spec-coverage.sh" "$provider_plan" "${test_files[@]}"
+          bash "$verify/falsification.sh" docs/plans/provider-service-management/evidence.md "$provider_plan"
 
       - name: Verify Docker build and SQLite readiness
         run: |

@@ -6,8 +6,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"youmeet/internal/adapters/handlers/appointment_handler"
+	"youmeet/internal/adapters/handlers/provider_handler"
 	"youmeet/internal/adapters/repositories"
 	"youmeet/internal/core/domain/appointment"
 	"youmeet/internal/core/domain/service"
@@ -188,4 +191,85 @@ func TestRouter_ClassifiesSQLiteWriteContention(t *testing.T) {
 		t.Fatalf("expected booking after lock cleared, got %d %s", response.Code, response.Body)
 	}
 	bookingRows(t, db, 1, 2)
+}
+
+// A provider-created service feeds customer booking and metadata edits preserve the reservation on both engines.
+func TestRouter_ProviderServiceLifecycleOnBothDatabases(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db, reader := bookingIntegrationPools(t, engine)
+			router := providerTestRouter(db, bookingClock)
+			const providerEmail = "lifecycle-provider@example.test"
+			const customerEmail = "lifecycle-customer@example.test"
+			profile := createProviderProfile(t, db, createCustomerFixture(t, db, providerEmail, "professional"), nil)
+			customerID := createCustomerFixture(t, db, customerEmail, "client")
+			providerToken := loginCustomerFixture(t, router, providerEmail)
+			customerToken := loginCustomerFixture(t, router, customerEmail)
+
+			const offered = `{"name":"Consultation","description":"First visit","price":30,"duration_minutes":30}`
+			created := providerRequest(router, http.MethodPost, providerServicesPath, providerToken, offered)
+			var ownService provider_handler.OwnService
+			if err := json.Unmarshal(created.Body.Bytes(), &ownService); err != nil ||
+				created.Code != http.StatusCreated || ownService.ID == uuid.Nil || ownService.ProfessionalID != profile {
+				t.Fatalf("expected newly created offering for provider %s, got %d %s (%v)", profile, created.Code, created.Body, err)
+			}
+			path := availabilityRoute(profile.String(), ownService.ID.String(), "?date=2026-12-07")
+			beforeHours := requestAvailability(router, path, customerToken)
+			bookingHours(t, db, profile, "09:00", "10:00")
+			afterHours := requestAvailability(router, path, customerToken)
+			start := bookingClock().Add(time.Hour)
+			var available appointment_handler.AvailableSlotsResponse
+			if err := json.Unmarshal(afterHours.Body.Bytes(), &available); err != nil || afterHours.Code != http.StatusOK ||
+				!slices.EqualFunc(available.StartTimes, []time.Time{start, start.Add(15 * time.Minute), start.Add(30 * time.Minute)}, time.Time.Equal) {
+				t.Fatalf("expected starts within the provider's configured hours, got %d %s (%v)", afterHours.Code, afterHours.Body, err)
+			}
+			var empty appointment_handler.AvailableSlotsResponse
+			if err := json.Unmarshal(beforeHours.Body.Bytes(), &empty); err != nil || beforeHours.Code != http.StatusOK ||
+				empty.StartTimes == nil || len(empty.StartTimes) != 0 {
+				t.Fatalf("expected an empty array before the provider had hours, got %d %s (%v)", beforeHours.Code, beforeHours.Body, err)
+			}
+
+			booking := sendBooking(router, customerToken, bookingBody(profile, ownService.ID, start.Format(time.RFC3339)))
+			var booked appointment.Appointment
+			if err := json.Unmarshal(booking.Body.Bytes(), &booked); err != nil || booking.Code != http.StatusCreated ||
+				booked.ID == uuid.Nil || booked.ClientID != customerID || booked.ServiceID != ownService.ID ||
+				booked.ProfessionalID != profile || !booked.StartTime.Equal(start) ||
+				!booked.EndTime.Equal(start.Add(30*time.Minute)) || booked.Status != "scheduled" {
+				t.Fatalf("expected the customer booking for the new service, got %d %s (%v)", booking.Code, booking.Body, err)
+			}
+			checkReservation := func() appointment.Appointment {
+				t.Helper()
+				bookingRows(t, reader, 1, 2)
+				var saved appointment.Appointment
+				if err := reader.First(&saved, "id = ?", booked.ID); err != nil {
+					t.Fatal(err)
+				}
+				var claims []appointment.Claim
+				if err := reader.Find(&claims, "appointment_id = ?", booked.ID); err != nil {
+					t.Fatal(err)
+				}
+				for _, bucket := range []time.Time{start, start.Add(15 * time.Minute)} {
+					if !slices.Contains(claims, appointment.Claim{
+						AppointmentID: booked.ID, ProfessionalID: profile, BucketStartUnix: bucket.Unix(),
+					}) {
+						t.Fatalf("missing expected booking claim for %s: %+v", bucket, claims)
+					}
+				}
+				return saved
+			}
+			original := checkReservation()
+
+			const replacement = `{"name":"Updated consultation","description":"","price":0}`
+			updated := providerRequest(router, http.MethodPut, serviceDetailsPath(ownService.ID), providerToken, replacement)
+			var details provider_handler.OwnService
+			if err := json.Unmarshal(updated.Body.Bytes(), &details); err != nil || updated.Code != http.StatusOK ||
+				details.ID != ownService.ID || details.ProfessionalID != profile || details.DurationMinutes != 30 ||
+				details.Name != "Updated consultation" || details.Description != "" || details.Price != 0 {
+				t.Fatalf("expected replacement with ownership and duration preserved, got %d %s (%v)", updated.Code, updated.Body, err)
+			}
+			if saved := checkReservation(); saved != original {
+				t.Fatalf("details replacement changed the appointment: got %+v, want %+v", saved, original)
+			}
+		})
+	}
 }
