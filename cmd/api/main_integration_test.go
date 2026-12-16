@@ -6,15 +6,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mattn/go-sqlite3"
 
 	"youmeet/internal/adapters/handlers/appointment_handler"
 	"youmeet/internal/adapters/handlers/provider_handler"
@@ -27,6 +30,15 @@ import (
 )
 
 func bookingIntegrationPools(t *testing.T, engine string) (repositories.DBClient, repositories.DBClient) {
+	t.Helper()
+	first, second := openBookingIntegrationPools(t, engine)
+	if err := migrate(first); err != nil {
+		t.Fatal(err)
+	}
+	return first, second
+}
+
+func openBookingIntegrationPools(t *testing.T, engine string) (repositories.DBClient, repositories.DBClient) {
 	t.Helper()
 	open, address := database.NewSQLiteClient, filepath.Join(t.TempDir(), "booking.db")
 	if engine == "postgres" {
@@ -44,11 +56,126 @@ func bookingIntegrationPools(t *testing.T, engine string) (repositories.DBClient
 		})
 		return db
 	}
-	first := connect()
-	if err := migrate(first); err != nil {
-		t.Fatal(err)
+	return connect(), connect()
+}
+
+// Additive startup preserves booking data while independent pools contend for the same guard.
+func TestScheduleGuard_UpgradesAndSerializes(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			first, second := openBookingIntegrationPools(t, engine)
+			if err := first.AutoMigrate(&appointment.Availability{}, &appointment.Appointment{}, &appointment.Claim{}); err != nil {
+				t.Fatal(err)
+			}
+			professionalID := uuid.New()
+			start := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+			legacy := appointment.Appointment{ID: uuid.New(), ProfessionalID: professionalID, ClientID: uuid.New(), ServiceID: uuid.New(),
+				StartTime: start, EndTime: start.Add(15 * time.Minute), Status: "scheduled"}
+			claimed := legacy
+			claimed.ID, claimed.StartTime, claimed.EndTime = uuid.New(), legacy.EndTime, legacy.EndTime.Add(15*time.Minute)
+			hour := appointment.Availability{ID: uuid.New(), ProfessionalID: professionalID, DayOfWeek: "monday", StartTime: "09:00", EndTime: "10:00"}
+			claim := appointment.Claim{ProfessionalID: professionalID, BucketStartUnix: claimed.StartTime.Unix(), AppointmentID: claimed.ID}
+			for _, row := range []any{&hour, &legacy, &claimed, &claim} {
+				if err := first.Create(row); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			type scheduleRows struct {
+				hours        []appointment.Availability
+				appointments []appointment.Appointment
+				claims       []appointment.Claim
+			}
+			readRows := func() scheduleRows {
+				t.Helper()
+				var result scheduleRows
+				if err := first.FindIDPage(&result.hours, 10); err != nil {
+					t.Fatal(err)
+				}
+				if err := first.FindIDPage(&result.appointments, 10); err != nil {
+					t.Fatal(err)
+				}
+				if err := first.Find(&result.claims); err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			before := readRows()
+			for range 2 {
+				if err := migrate(first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := readRows(); !reflect.DeepEqual(got, before) {
+				t.Fatalf("upgrade changed existing schedule, appointments or claims: got %+v, want %+v", got, before)
+			}
+
+			for _, phase := range []string{"first_use", "existing_guard"} {
+				t.Run(phase, func(t *testing.T) {
+					checkGuardContention(t, engine, first, second, professionalID)
+				})
+			}
+		})
 	}
-	return first, connect()
+}
+
+func checkGuardContention(t *testing.T, engine string, first, second repositories.DBClient, professionalID uuid.UUID) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	held := make(chan struct{})
+	release := make(chan struct{}, 1)
+	defer close(release)
+	holderResult := make(chan error, 1)
+	go func() {
+		holderResult <- repositories.WithProfessionalScheduleWrite(ctx, first, professionalID, func(repositories.DBClient) error {
+			close(held)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-holderResult:
+		t.Fatalf("first writer failed to acquire guard: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	noop := func(repositories.DBClient) error { return nil }
+	if engine == "postgres" {
+		if err := repositories.WithProfessionalScheduleWrite(ctx, second, uuid.New(), noop); err != nil {
+			t.Fatalf("different professional should proceed while first guard is held: %v", err)
+		}
+	}
+	contenderCtx, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	entered := false
+	err := repositories.WithProfessionalScheduleWrite(contenderCtx, second, professionalID, func(repositories.DBClient) error {
+		entered = true
+		return nil
+	})
+	if entered {
+		t.Fatal("second writer entered before the first released the guard")
+	}
+	if engine == "sqlite" {
+		var busy sqlite3.Error
+		if !errors.As(err, &busy) || (busy.Code != sqlite3.ErrBusy && busy.Code != sqlite3.ErrLocked) {
+			t.Fatalf("expected SQLite busy or locked, got %v", err)
+		}
+	} else if !errors.Is(err, appointment.ErrScheduleTemporarilyUnavailable) {
+		t.Fatalf("expected PostgreSQL temporary schedule error, got %v", err)
+	}
+	release <- struct{}{}
+	if err := <-holderResult; err != nil {
+		t.Fatalf("first writer failed to commit: %v", err)
+	}
+	if err := repositories.WithProfessionalScheduleWrite(ctx, second, professionalID, noop); err != nil {
+		t.Fatalf("next writer failed after guard release: %v", err)
+	}
 }
 
 type simultaneousBookingWrite struct {

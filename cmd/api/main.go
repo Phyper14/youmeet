@@ -81,7 +81,7 @@ func run(ctx context.Context, listen func(context.Context) (net.Listener, error)
 }
 
 func migrate(db repositories.DBClient) error {
-	return db.AutoMigrate(
+	if err := db.AutoMigrate(
 		&user.User{},
 		&auth.Session{},
 		&user.Company{},
@@ -90,7 +90,10 @@ func migrate(db repositories.DBClient) error {
 		&appointment.Claim{},
 		&appointment.Availability{},
 		&service.Service{},
-	)
+	); err != nil {
+		return err
+	}
+	return repositories.MigrateProfessionalScheduleGuardV1(db)
 }
 
 func newHTTPServer(handler http.Handler) *http.Server {
