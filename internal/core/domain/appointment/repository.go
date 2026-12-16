@@ -39,3 +39,23 @@ type BookingScheduleTx interface {
 type BookingScheduleStore interface {
 	WithBooking(ctx context.Context, professionalID uuid.UUID, run func(BookingScheduleTx) error) error
 }
+
+const MaxWeeklyWindows = 28
+
+var ErrScheduleRevisionConflict = errors.New("weekly availability revision conflict")
+
+type WeeklyWindow struct {
+	DayOfWeek string
+	StartTime string
+	EndTime   string
+}
+
+type WeeklySchedule struct {
+	Revision string
+	Windows  []WeeklyWindow
+}
+
+type WeeklyAvailabilityStore interface {
+	ReadWeekly(ctx context.Context, professionalID uuid.UUID) (WeeklySchedule, error)
+	ReplaceWeekly(ctx context.Context, accountID, professionalID uuid.UUID, expected, nextRevision string, windows []WeeklyWindow) (WeeklySchedule, error)
+}
