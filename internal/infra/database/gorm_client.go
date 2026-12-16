@@ -100,6 +100,19 @@ func (c *gormClient) Find(dest any, conds ...any) error {
 	return c.db.Find(dest, conds...).Error
 }
 
+func (c *gormClient) FindIDPage(dest any, limit int) error {
+	return c.db.Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}}).Limit(limit).Find(dest).Error
+}
+
+func (c *gormClient) SelectColumns(columns []string) repositories.DBClient {
+	return &gormClient{db: c.db.Select(columns)}
+}
+
+func (c *gormClient) UpdateFields(model any, fields map[string]any) (int64, error) {
+	result := c.db.Model(model).Updates(fields)
+	return result.RowsAffected, result.Error
+}
+
 func (c *gormClient) Where(query any, args ...any) repositories.DBClient {
 	return &gormClient{db: c.db.Where(query, args...)}
 }

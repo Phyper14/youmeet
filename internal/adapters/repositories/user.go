@@ -123,3 +123,14 @@ func (r *ProfessionalRepository) ListByCompanyID(ctx context.Context, companyID 
 	err := r.db.Find(&professionals, "company_id = ?", companyID)
 	return professionals, err
 }
+
+func (r *ProfessionalRepository) FindIndependentByUserID(ctx context.Context, userID uuid.UUID) (uuid.UUID, error) {
+	var profiles []user.Professional
+	if err := r.db.WithContext(ctx).Where("user_id = ?", userID).FindIDPage(&profiles, 2); err != nil {
+		return uuid.Nil, fmt.Errorf("find independent professional: %w", err)
+	}
+	if len(profiles) != 1 || profiles[0].CompanyID != nil {
+		return uuid.Nil, user.ErrIndependentProfileRequired
+	}
+	return profiles[0].ID, nil
+}

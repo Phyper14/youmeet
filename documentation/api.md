@@ -71,59 +71,68 @@ Autentica um usuário existente.
 
 Use o token retornado pelo seu login nos exemplos com `$token`.
 
+## Serviços do profissional independente
+
+Use o token de uma conta `professional` com um único perfil independente.
+
+- `POST /professionals/me/services` cria um serviço e retorna `201`. Envie
+  `name`, `description`, `price` e `duration_minutes`. A descrição pode ser
+  vazia e o preço anunciado pode ser zero. A duração é um inteiro de 15 a 480
+  minutos, em múltiplos de 15.
+- `GET /professionals/me/services` retorna `200` e até 50 serviços próprios
+  ordenados pelo ID. Use o UUID de `next_after` como `?after=<uuid>` na próxima
+  requisição. A última página retorna `next_after: null`. Sem serviços, a
+  resposta contém `items: []`.
+- `PUT /professionals/me/services/{serviceId}/details` substitui `name`,
+  `description` e `price` e retorna `200`. O serviço preserva o proprietário
+  e a duração. IDs ausentes ou de outro profissional retornam `404`.
+
+A API identifica o proprietário pelo token e retorna `professional_id` com
+o ID do perfil. POST e PUT aceitam até 4 KiB de JSON. As respostas de sucesso
+incluem `Cache-Control: no-store` e o limite de preço é 1.000.000. Antes de
+habilitar essas rotas em uma instalação SQLite existente, verifique se os IDs
+dos serviços próprios e dos perfis estão em formato UUID canônico. Adie a
+ativação se precisar corrigir os dados.
+
 ## Configurar horários de um profissional independente
 
-Cadastre o profissional como `professional` e obtenha o ID do perfil em
-`professionals.id` a partir do ID da conta (`professionals.user_id`). O perfil
-deve ter `company_id` nulo. O operador cria o serviço em `services` e informa
-esse ID de perfil em `independent_professional_id`. A duração é de 15 a 480
-minutos, em múltiplos de 15. O preço deve estar preenchido.
+Os horários semanais continuam sob controle do operador. O serviço criado pela
+API usa os horários do perfil. Sem horários cadastrados, a consulta do cliente
+retorna `start_times: []`.
 
 Cadastre uma linha em `availabilities` para cada intervalo semanal. Informe o
 dia da semana em inglês minúsculo, por exemplo, `monday`, e horários UTC no
 formato `HH:MM`. Use `24:00` somente como horário final. Faça alterações de
 configuração com o recebimento de agendamentos suspenso.
 
-No PostgreSQL, use variáveis do `psql` com citação como literal SQL. Os valores
-abaixo são IDs UUID já definidos pelo operador. Confira que ambas as inserções
-afetaram uma linha antes de publicar o serviço.
+No PostgreSQL, use o `professional_id` retornado pela API e um UUID para o
+novo intervalo. Confira que a inserção afetou uma linha antes de publicar.
 
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -v professional_id="$professional_id" \
-  -v service_id="$service_id" -v availability_id="$availability_id" <<'SQL'
-BEGIN;
-INSERT INTO services (id, name, duration, price, independent_professional_id)
-SELECT :'service_id', 'Consulta', 30, 0, id
-FROM professionals WHERE id = :'professional_id' AND company_id IS NULL;
+  -v availability_id="$availability_id" <<'SQL'
 INSERT INTO availabilities (id, professional_id, day_of_week, start_time, end_time)
-SELECT :'availability_id', independent_professional_id, 'monday', '09:00', '12:00'
-FROM services WHERE id = :'service_id';
-COMMIT;
+SELECT :'availability_id', id, 'monday', '09:00', '12:00'
+FROM professionals WHERE id = :'professional_id' AND company_id IS NULL;
 SQL
 ```
 
-No SQLite, passe os valores separadamente e use parâmetros `?`. O exemplo usa
-`sqlite3` da biblioteca padrão do Python.
+No SQLite, passe os valores separadamente e use parâmetros `?`.
 
 ```bash
-python3 - "$DB_PATH" "$professional_id" "$service_id" "$availability_id" <<'PYTHON'
+python3 - "$DB_PATH" "$professional_id" "$availability_id" <<'PYTHON'
 import sqlite3
 import sys
 
-path, professional_id, service_id, availability_id = sys.argv[1:]
+path, professional_id, availability_id = sys.argv[1:]
 with sqlite3.connect(path) as db:
     created = db.execute(
-        "INSERT INTO services (id, name, duration, price, independent_professional_id) "
-        "SELECT ?, ?, ?, ?, id FROM professionals WHERE id = ? AND company_id IS NULL",
-        (service_id, "Consulta", 30, 0, professional_id),
+        "INSERT INTO availabilities (id, professional_id, day_of_week, start_time, end_time) "
+        "SELECT ?, id, ?, ?, ? FROM professionals WHERE id = ? AND company_id IS NULL",
+        (availability_id, "monday", "09:00", "12:00", professional_id),
     )
     if created.rowcount != 1:
         raise ValueError("Profissional independente não encontrado")
-    db.execute(
-        "INSERT INTO availabilities (id, professional_id, day_of_week, start_time, end_time) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (availability_id, professional_id, "monday", "09:00", "12:00"),
-    )
 PYTHON
 ```
 

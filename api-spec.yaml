@@ -12,6 +12,8 @@ tags:
     description: Customer availability and bookings.
   - name: Health
     description: Process probes.
+  - name: ProviderServices
+    description: Owned service management for independent professionals.
 paths:
   /auth/register:
     post:
@@ -173,6 +175,90 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Readiness'}
+  /professionals/me/services:
+    get:
+      operationId: listOwnServices
+      summary: List the authenticated independent professional's services
+      description: Returns up to 50 owned services in ascending service ID order. Supply next_after to fetch the following page. Other query keys, empty cursors and repeated cursors are rejected.
+      tags: [ProviderServices]
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: after
+          in: query
+          required: false
+          schema: {$ref: '#/components/schemas/CustomerUUID'}
+      responses:
+        '200':
+          description: A page of services. An empty collection is returned as an array.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OwnedServicePage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ProviderForbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
+    post:
+      operationId: createOwnService
+      summary: Create a service for the authenticated independent professional
+      description: Ownership comes from the bearer session. The new service uses the professional's existing configured hours. JSON is capped at 4 KiB.
+      tags: [ProviderServices]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateOwnServiceRequest'}
+      responses:
+        '201':
+          description: Service created and owned by the authenticated professional.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OwnService'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ProviderForbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /professionals/me/services/{serviceId}/details:
+    put:
+      operationId: replaceOwnServiceDetails
+      summary: Replace customer-facing details of an owned service
+      description: Replaces name, description and advertised price. JSON is capped at 4 KiB. Duration and ownership fields are rejected.
+      tags: [ProviderServices]
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: serviceId
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/CustomerUUID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OwnServiceDetailsRequest'}
+      responses:
+        '200':
+          description: Details replaced. Repeating the same request has the same resource effect.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OwnService'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ProviderForbidden'}
+        '404':
+          description: Service missing or outside the authenticated professional's ownership.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '500': {$ref: '#/components/responses/Internal'}
 components:
   securitySchemes:
     bearerAuth:
@@ -189,6 +275,69 @@ components:
       required: true
       schema: {type: string, const: Bearer}
   schemas:
+    OwnServiceName:
+      type: string
+      minLength: 1
+      maxLength: 120
+      pattern: '^[^\u0000]+$'
+      description: Nonblank after trimming surrounding whitespace. The trimmed name is stored.
+    OwnServiceDescription:
+      type: string
+      maxLength: 500
+      pattern: '^[^\u0000]*$'
+      description: Empty text is allowed. Null and NUL characters are rejected.
+    OwnServicePrice:
+      type: number
+      minimum: 0
+      maximum: 1000000
+      description: Advertised price using the existing service price representation.
+    OwnServiceDetailsRequest:
+      type: object
+      additionalProperties: false
+      required: [name, description, price]
+      properties:
+        name: {$ref: '#/components/schemas/OwnServiceName'}
+        description: {$ref: '#/components/schemas/OwnServiceDescription'}
+        price: {$ref: '#/components/schemas/OwnServicePrice'}
+    CreateOwnServiceRequest:
+      type: object
+      additionalProperties: false
+      required: [name, description, price, duration_minutes]
+      properties:
+        name: {$ref: '#/components/schemas/OwnServiceName'}
+        description: {$ref: '#/components/schemas/OwnServiceDescription'}
+        price: {$ref: '#/components/schemas/OwnServicePrice'}
+        duration_minutes:
+          type: integer
+          minimum: 15
+          maximum: 480
+          multipleOf: 15
+          description: Send a base-10 JSON integer literal without a fraction or exponent.
+    OwnService:
+      type: object
+      additionalProperties: false
+      required: [id, professional_id, name, description, price, duration_minutes]
+      properties:
+        id: {$ref: '#/components/schemas/CustomerUUID'}
+        professional_id: {$ref: '#/components/schemas/CustomerUUID'}
+        name: {type: string}
+        description: {type: string}
+        price: {type: number}
+        duration_minutes: {type: integer}
+    OwnedServicePage:
+      type: object
+      additionalProperties: false
+      required: [items, next_after]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items: {$ref: '#/components/schemas/OwnService'}
+        next_after:
+          description: Next page's after cursor. Null marks the last page.
+          oneOf:
+            - {$ref: '#/components/schemas/CustomerUUID'}
+            - {type: 'null'}
     UUID:
       type: string
       format: uuid
@@ -328,6 +477,11 @@ components:
           schema: {$ref: '#/components/schemas/Error'}
     Forbidden:
       description: Customer role or matching customer identity required.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    ProviderForbidden:
+      description: An independent professional session and unambiguous professional profile are required.
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}

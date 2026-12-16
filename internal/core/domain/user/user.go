@@ -1,8 +1,10 @@
 package user
 
 import (
-	"github.com/google/uuid"
+	"errors"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type User struct {
@@ -21,6 +23,8 @@ type Company struct {
 	CreatedAt time.Time `json:"created_at" gorm:"autoCreateTime"`
 	User      User      `gorm:"foreignKey:UserID"`
 }
+
+var ErrIndependentProfileRequired = errors.New("independent professional profile required")
 
 type Professional struct {
 	ID        uuid.UUID  `json:"id" gorm:"primaryKey;type:uuid"`

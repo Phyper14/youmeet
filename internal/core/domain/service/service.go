@@ -2,9 +2,9 @@ package service
 
 import (
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
-	"time"
 )
 
 type Service struct {
@@ -25,4 +25,27 @@ type BookableService struct {
 	ID                        uuid.UUID
 	IndependentProfessionalID *uuid.UUID
 	Duration                  int
+}
+
+type OwnedDetails struct {
+	Name        string
+	Description string
+	Price       float64
+}
+
+type CreateOwnedInput struct {
+	Details         OwnedDetails
+	DurationMinutes int
+}
+
+type Owned struct {
+	ID              uuid.UUID
+	ProfessionalID  uuid.UUID
+	Details         OwnedDetails
+	DurationMinutes int
+}
+
+type OwnedPage struct {
+	Items     []Owned
+	NextAfter *uuid.UUID
 }

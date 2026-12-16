@@ -17,6 +17,7 @@ import (
 	"youmeet/internal/adapters/handlers"
 	"youmeet/internal/adapters/handlers/appointment_handler"
 	"youmeet/internal/adapters/handlers/auth_handler"
+	"youmeet/internal/adapters/handlers/provider_handler"
 	"youmeet/internal/adapters/repositories"
 	"youmeet/internal/core/domain/appointment"
 	"youmeet/internal/core/domain/auth"
@@ -63,17 +64,20 @@ func run(ctx context.Context, listen func(context.Context) (net.Listener, error)
 	userRepo := repositories.NewUserRepository(db)
 	appointmentRepo := repositories.NewAppointmentRepository(db)
 	serviceRepo := repositories.NewServiceRepository(db)
+	professionalRepo := repositories.NewProfessionalRepository(db)
 
 	// Serviços
 	authService := services.NewAuthService(userRepo, repositories.NewSessionRepository(db), time.Now)
-	bookingService := services.NewBookingService(appointmentRepo, serviceRepo, repositories.NewProfessionalRepository(db), repositories.NewAvailabilityRepository(db), time.Now)
+	bookingService := services.NewBookingService(appointmentRepo, serviceRepo, professionalRepo, repositories.NewAvailabilityRepository(db), time.Now)
+
+	providerService := services.NewProviderService(professionalRepo, serviceRepo)
 
 	listener, err := listen(startup)
 	if err != nil {
 		return errors.Join(fmt.Errorf("listen for HTTP: %w", err), db.Close())
 	}
 	stopStartup()
-	return serveHTTP(ctx, newHTTPServer(newRouter(authService, bookingService)), listener, db.Close)
+	return serveHTTP(ctx, newHTTPServer(newRouter(authService, bookingService, providerService)), listener, db.Close)
 }
 
 func migrate(db repositories.DBClient) error {
@@ -121,7 +125,7 @@ func serveHTTP(ctx context.Context, server *http.Server, listener net.Listener, 
 	}
 }
 
-func newRouter(authService *services.AuthService, bookingService *services.BookingService) *gin.Engine {
+func newRouter(authService *services.AuthService, bookingService *services.BookingService, providerService *services.ProviderService) *gin.Engine {
 	// Handlers
 	authHandler := auth_handler.NewHandler(authService)
 	appointmentHandler := appointment_handler.NewHandler(bookingService)
@@ -147,6 +151,13 @@ func newRouter(authService *services.AuthService, bookingService *services.Booki
 	r.POST("/appointments", authHandler.RequireCustomer("bookAppointment"), appointmentHandler.BookAppointment)
 	r.GET("/professionals/:professionalId/services/:serviceId/availability", authHandler.RequireCustomer("listAvailableSlots"), appointmentHandler.ListAvailableSlots)
 	r.GET("/appointments/:clientId", authHandler.RequireCustomer("listCustomerAppointments"), appointmentHandler.GetAppointments)
+
+	if providerService != nil {
+		providerHandler := provider_handler.NewHandler(providerService)
+		r.GET("/professionals/me/services", authHandler.RequireProfessional("listOwnServices"), providerHandler.ListOwnServices)
+		r.POST("/professionals/me/services", authHandler.RequireProfessional("createOwnService"), providerHandler.CreateOwnService)
+		r.PUT("/professionals/me/services/:serviceId/details", authHandler.RequireProfessional("replaceOwnServiceDetails"), providerHandler.ReplaceOwnServiceDetails)
+	}
 
 	r.GET("/health-check/liveness", getLiveness)
 	r.GET("/health-check/readiness", getReadiness)
