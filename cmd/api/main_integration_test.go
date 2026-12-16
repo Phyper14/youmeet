@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -183,11 +184,11 @@ type simultaneousBookingWrite struct {
 	beforeWrite func(context.Context) error
 }
 
-func (db simultaneousBookingWrite) Transaction(ctx context.Context, run func(repositories.DBClient) error) error {
+func (db simultaneousBookingWrite) TransactionWithOptions(ctx context.Context, opts *sql.TxOptions, run func(repositories.DBClient) error) error {
 	if err := db.beforeWrite(ctx); err != nil {
 		return err
 	}
-	return db.DBClient.Transaction(ctx, run)
+	return db.DBClient.TransactionWithOptions(ctx, opts, run)
 }
 
 // Competing customers and services share the professional's occupied buckets across database pools.
@@ -278,6 +279,10 @@ func TestRouter_RejectsLegacyAppointmentOverlap(t *testing.T) {
 			if err := db.Create(&legacy); err != nil {
 				t.Fatal(err)
 			}
+			var before appointment.Appointment
+			if err := db.First(&before, "id = ?", legacy.ID); err != nil {
+				t.Fatal(err)
+			}
 			listed := requestAvailability(router, availabilityRoute(pro.String(), svc.String(), "?date=2026-12-07"), token)
 			var slots appointment_handler.AvailableSlotsResponse
 			if err := json.Unmarshal(listed.Body.Bytes(), &slots); err != nil || listed.Code != 200 ||
@@ -286,6 +291,13 @@ func TestRouter_RejectsLegacyAppointmentOverlap(t *testing.T) {
 			}
 			requireCustomerError(t, sendBooking(router, token, bookingBody(pro, svc, "2026-12-07T09:15:00Z")), 409, "slot_unavailable", "")
 			bookingRows(t, db, 1, 0)
+			var after appointment.Appointment
+			if err := db.First(&after, "id = ?", legacy.ID); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(after, before) {
+				t.Fatalf("legacy appointment changed: got %+v, want %+v", after, before)
+			}
 		})
 	}
 }

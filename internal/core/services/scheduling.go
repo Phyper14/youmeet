@@ -41,8 +41,8 @@ func validOfferingDuration(duration int) bool {
 	return duration >= 15 && duration <= 480 && duration%int(bookingGrid/time.Minute) == 0
 }
 
-func (s *BookingService) loadSchedule(ctx context.Context, professionalID, serviceID uuid.UUID, day time.Time) (bookableSchedule, error) {
-	offering, err := s.serviceRepo.GetBookableService(ctx, serviceID)
+func loadSchedule(ctx context.Context, reader appointment.BookingScheduleReader, professionalID, serviceID uuid.UUID, day time.Time) (bookableSchedule, error) {
+	offering, err := reader.GetBookableService(ctx, serviceID)
 	if err != nil {
 		return bookableSchedule{}, fmt.Errorf("find service for booking: %w", err)
 	}
@@ -50,14 +50,14 @@ func (s *BookingService) loadSchedule(ctx context.Context, professionalID, servi
 		!validOfferingDuration(offering.Duration) {
 		return bookableSchedule{}, service.ErrOfferingNotFound
 	}
-	professional, err := s.professionalRepo.GetProfessionalByID(ctx, professionalID)
+	professional, err := reader.GetProfessionalByID(ctx, professionalID)
 	if err != nil {
 		return bookableSchedule{}, fmt.Errorf("find provider for booking: %w", err)
 	}
 	if professional == nil || professional.CompanyID != nil {
 		return bookableSchedule{}, service.ErrOfferingNotFound
 	}
-	hours, err := s.availabilityRepo.GetByProfessional(ctx, professionalID)
+	hours, err := reader.GetByProfessional(ctx, professionalID)
 	if err != nil {
 		return bookableSchedule{}, fmt.Errorf("read provider schedule: %w", err)
 	}
@@ -65,7 +65,7 @@ func (s *BookingService) loadSchedule(ctx context.Context, professionalID, servi
 	if err != nil {
 		return bookableSchedule{}, fmt.Errorf("interpret provider schedule: %w", err)
 	}
-	scheduled, err := s.appointmentRepo.ListScheduled(ctx, professionalID, day, day.AddDate(0, 0, 1))
+	scheduled, err := reader.ListScheduled(ctx, professionalID, day, day.AddDate(0, 0, 1))
 	if err != nil {
 		return bookableSchedule{}, fmt.Errorf("read occupied time: %w", err)
 	}
@@ -138,7 +138,7 @@ func (s *BookingService) ListAvailableSlots(ctx context.Context, professionalID,
 	if err != nil {
 		return appointment.AvailableSlots{}, err
 	}
-	schedule, err := s.loadSchedule(ctx, professionalID, serviceID, day)
+	schedule, err := loadSchedule(ctx, s.advisoryReaders, professionalID, serviceID, day)
 	if err != nil {
 		return appointment.AvailableSlots{}, err
 	}

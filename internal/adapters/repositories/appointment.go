@@ -18,7 +18,34 @@ func NewAppointmentRepository(db DBClient) *AppointmentRepository {
 	return &AppointmentRepository{db: db}
 }
 
-func (r *AppointmentRepository) CreateAppointmentWithClaims(ctx context.Context, appt *appointment.Appointment, bucketStarts []int64) error {
+type bookingScheduleTx struct {
+	*AppointmentRepository
+	*AvailabilityRepository
+	*ProfessionalRepository
+	*ServiceRepository
+	professionalID uuid.UUID
+}
+
+func (r *AppointmentRepository) WithBooking(ctx context.Context, professionalID uuid.UUID, run func(appointment.BookingScheduleTx) error) error {
+	return WithProfessionalScheduleWrite(ctx, r.db, professionalID, func(tx DBClient) error {
+		return run(bookingScheduleTx{
+			AppointmentRepository:  NewAppointmentRepository(tx),
+			AvailabilityRepository: NewAvailabilityRepository(tx),
+			ProfessionalRepository: NewProfessionalRepository(tx),
+			ServiceRepository:      NewServiceRepository(tx),
+			professionalID:         professionalID,
+		})
+	})
+}
+
+func (tx bookingScheduleTx) CreateAppointmentWithClaims(ctx context.Context, appt *appointment.Appointment, bucketStarts []int64) error {
+	if appt.ProfessionalID != tx.professionalID {
+		return fmt.Errorf("appointment professional does not match schedule guard")
+	}
+	return createAppointmentWithClaims(tx.AppointmentRepository.db.WithContext(ctx), appt, bucketStarts)
+}
+
+func createAppointmentWithClaims(tx DBClient, appt *appointment.Appointment, bucketStarts []int64) error {
 	claims := make([]appointment.Claim, len(bucketStarts))
 	for i, start := range bucketStarts {
 		claims[i] = appointment.Claim{
@@ -27,20 +54,18 @@ func (r *AppointmentRepository) CreateAppointmentWithClaims(ctx context.Context,
 			AppointmentID:   appt.ID,
 		}
 	}
-	return r.db.Transaction(ctx, func(tx DBClient) error {
-		if err := tx.Create(appt); err != nil {
-			return fmt.Errorf("create appointment: %w", err)
-		}
-		count, err := tx.InsertOnConflict(&claims, []string{"professional_id", "bucket_start_unix"}, nil)
-		if err != nil {
-			return fmt.Errorf("create appointment claims: %w", err)
-		}
-		// A short insert can already have written other claims in this batch.
-		if count != int64(len(claims)) {
-			return appointment.ErrSlotUnavailable
-		}
-		return nil
-	})
+	if err := tx.Create(appt); err != nil {
+		return fmt.Errorf("create appointment: %w", err)
+	}
+	count, err := tx.InsertOnConflict(&claims, []string{"professional_id", "bucket_start_unix"}, nil)
+	if err != nil {
+		return fmt.Errorf("create appointment claims: %w", err)
+	}
+	// A short insert can already have written other claims in this batch.
+	if count != int64(len(claims)) {
+		return appointment.ErrSlotUnavailable
+	}
+	return nil
 }
 
 func (r *AppointmentRepository) GetAppointmentByID(ctx context.Context, id uuid.UUID) (*appointment.Appointment, error) {
@@ -69,10 +94,6 @@ type AvailabilityRepository struct {
 
 func NewAvailabilityRepository(db DBClient) *AvailabilityRepository {
 	return &AvailabilityRepository{db: db}
-}
-
-func (r *AvailabilityRepository) CreateAvailability(ctx context.Context, availability *appointment.Availability) error {
-	return r.db.Create(availability)
 }
 
 func (r *AvailabilityRepository) GetByProfessional(ctx context.Context, professionalID uuid.UUID) ([]*appointment.Availability, error) {

@@ -20,6 +20,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mattn/go-sqlite3"
+
+	"youmeet/internal/core/domain/appointment"
 )
 
 const BodyLimit = 4 * 1024
@@ -79,10 +81,15 @@ func WriteError(c *gin.Context, operation string, status int, code, message stri
 }
 
 func WriteStorageError(c *gin.Context, operation string, err error) {
+	if errors.Is(err, context.Canceled) && errors.Is(c.Request.Context().Err(), context.Canceled) {
+		c.Abort()
+		return
+	}
 	var sqlite sqlite3.Error
 	var postgres *pgconn.PgError
 	var transport *net.OpError
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.ErrBadConn) || pgconn.SafeToRetry(err) ||
+	if errors.Is(err, appointment.ErrScheduleTemporarilyUnavailable) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.ErrBadConn) || pgconn.SafeToRetry(err) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.As(err, &transport) ||
 		(errors.As(err, &sqlite) && (sqlite.Code == sqlite3.ErrBusy || sqlite.Code == sqlite3.ErrLocked)) ||
 		(errors.As(err, &postgres) && (postgres.Code == "57P01" || postgres.Code == "57P02" || postgres.Code == "57P03" || postgres.Code == "53300" || (len(postgres.Code) == 5 && postgres.Code[:2] == "08"))) {

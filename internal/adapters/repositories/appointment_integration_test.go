@@ -5,6 +5,7 @@ package repositories_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -22,15 +23,19 @@ type failingClaimBatch struct {
 	repositories.DBClient
 }
 
-func (db failingClaimBatch) Transaction(ctx context.Context, run func(repositories.DBClient) error) error {
-	return db.DBClient.Transaction(ctx, func(tx repositories.DBClient) error {
+func (db failingClaimBatch) TransactionWithOptions(ctx context.Context, opts *sql.TxOptions, run func(repositories.DBClient) error) error {
+	return db.DBClient.TransactionWithOptions(ctx, opts, func(tx repositories.DBClient) error {
 		return run(failingClaimBatch{tx})
 	})
 }
 
+func (db failingClaimBatch) WithContext(ctx context.Context) repositories.DBClient {
+	return failingClaimBatch{db.DBClient.WithContext(ctx)}
+}
+
 func (db failingClaimBatch) InsertOnConflict(value any, keys, updates []string) (int64, error) {
 	count, err := db.DBClient.InsertOnConflict(value, keys, updates)
-	if err != nil {
+	if _, isClaims := value.(*[]appointment.Claim); err != nil || !isClaims {
 		return count, err
 	}
 	// Force a real unique-key error after the appointment and claims are written.
@@ -46,6 +51,11 @@ func TestAppointmentRepository_RollsBackPartialClaims(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			professionalID := uuid.New()
+			reserve := func(store appointment.BookingScheduleStore, appt *appointment.Appointment, buckets []int64) error {
+				return store.WithBooking(ctx, professionalID, func(tx appointment.BookingScheduleTx) error {
+					return tx.CreateAppointmentWithClaims(ctx, appt, buckets)
+				})
+			}
 			start := time.Date(2026, time.December, 12, 9, 0, 0, 0, time.UTC)
 			next := start.Add(15 * time.Minute)
 			booking := func(from, to time.Time) *appointment.Appointment {
@@ -53,7 +63,7 @@ func TestAppointmentRepository_RollsBackPartialClaims(t *testing.T) {
 					ServiceID: uuid.New(), StartTime: from, EndTime: to, Status: "scheduled"}
 			}
 			existing := booking(next, next.Add(15*time.Minute))
-			if err := repo.CreateAppointmentWithClaims(ctx, existing, []int64{next.Unix()}); err != nil {
+			if err := reserve(repo, existing, []int64{next.Unix()}); err != nil {
 				t.Fatalf("create existing appointment: %v", err)
 			}
 			assertOriginal := func(phase string) {
@@ -73,7 +83,7 @@ func TestAppointmentRepository_RollsBackPartialClaims(t *testing.T) {
 			}
 
 			overlapping := booking(start, existing.EndTime)
-			err := repo.CreateAppointmentWithClaims(ctx, overlapping, []int64{start.Unix(), next.Unix()})
+			err := reserve(repo, overlapping, []int64{start.Unix(), next.Unix()})
 			if !errors.Is(err, appointment.ErrSlotUnavailable) {
 				t.Fatalf("partial conflict error = %v; want slot unavailable", err)
 			}
@@ -81,13 +91,13 @@ func TestAppointmentRepository_RollsBackPartialClaims(t *testing.T) {
 
 			free := booking(start, next)
 			failingRepo := repositories.NewAppointmentRepository(failingClaimBatch{db})
-			err = failingRepo.CreateAppointmentWithClaims(ctx, free, []int64{start.Unix()})
+			err = reserve(failingRepo, free, []int64{start.Unix()})
 			if err == nil || errors.Is(err, appointment.ErrSlotUnavailable) {
 				t.Fatalf("injected unique violation error = %v; want storage failure", err)
 			}
 			assertOriginal("injected unique violation")
 
-			if err := repo.CreateAppointmentWithClaims(ctx, free, []int64{start.Unix()}); err != nil {
+			if err := reserve(repo, free, []int64{start.Unix()}); err != nil {
 				t.Fatalf("book previously free bucket after rollback: %v", err)
 			}
 			var claim appointment.Claim
@@ -117,6 +127,9 @@ func openClaimTestDatabase(t *testing.T, engine string) repositories.DBClient {
 		}
 	})
 	if err := db.AutoMigrate(&appointment.Appointment{}, &appointment.Claim{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repositories.MigrateProfessionalScheduleGuardV1(db); err != nil {
 		t.Fatal(err)
 	}
 	return db

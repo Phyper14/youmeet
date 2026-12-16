@@ -100,6 +100,7 @@ func TestBookingService_EnumeratesWorkingStarts(t *testing.T) {
 			{DayOfWeek: "monday", StartTime: "08:00", EndTime: "10:00"},
 			{DayOfWeek: "sunday", StartTime: "23:00", EndTime: "24:00"},
 		}},
+		nil,
 		func() time.Time { return now },
 	)
 	cases := []struct {

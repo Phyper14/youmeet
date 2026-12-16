@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
@@ -854,8 +855,9 @@ func TestHTTPServer_BoundsAndDrainsRequests(t *testing.T) {
 }
 
 func testBookingService(db repositories.DBClient, now func() time.Time) *services.BookingService {
-	return services.NewBookingService(repositories.NewAppointmentRepository(db), repositories.NewServiceRepository(db),
-		repositories.NewProfessionalRepository(db), repositories.NewAvailabilityRepository(db), now)
+	appointments := repositories.NewAppointmentRepository(db)
+	return services.NewBookingService(appointments, repositories.NewServiceRepository(db),
+		repositories.NewProfessionalRepository(db), repositories.NewAvailabilityRepository(db), appointments, now)
 }
 
 func availabilityTestDB(t *testing.T) repositories.DBClient {
@@ -1000,6 +1002,9 @@ func bookingTestDB(t *testing.T) repositories.DBClient {
 	if err := db.AutoMigrate(&appointment.Claim{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := repositories.MigrateProfessionalScheduleGuardV1(db); err != nil {
+		t.Fatal(err)
+	}
 	return db
 }
 
@@ -1125,15 +1130,41 @@ func TestRouter_RejectsLegacyAndInvalidBookingRequests(t *testing.T) {
 	t.Run("start elapsed during schedule reads", func(t *testing.T) {
 		now := time.Date(2026, 12, 7, 8, 59, 59, 0, time.UTC)
 		authService := services.NewAuthService(repositories.NewUserRepository(db), repositories.NewSessionRepository(db), bookingClock)
-		bookingService := testBookingService(db, func() time.Time {
-			sample := now
+		appointments := repositories.NewAppointmentRepository(db)
+		store := bookingReadHook{BookingScheduleStore: appointments, afterRead: func() {
 			now = time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
-			return sample
-		})
+		}}
+		bookingService := services.NewBookingService(appointments, repositories.NewServiceRepository(db),
+			repositories.NewProfessionalRepository(db), repositories.NewAvailabilityRepository(db),
+			store, func() time.Time { return now })
 		expiring := newRouter(authService, bookingService, nil)
 		requireCustomerError(t, sendBooking(expiring, token, valid), http.StatusConflict, "slot_unavailable", "")
 		bookingRows(t, db, 0, 0)
 	})
+}
+
+type bookingReadHook struct {
+	appointment.BookingScheduleStore
+	afterRead func()
+}
+
+func (s bookingReadHook) WithBooking(ctx context.Context, professionalID uuid.UUID, run func(appointment.BookingScheduleTx) error) error {
+	return s.BookingScheduleStore.WithBooking(ctx, professionalID, func(tx appointment.BookingScheduleTx) error {
+		return run(bookingReadHookTx{BookingScheduleTx: tx, afterRead: s.afterRead})
+	})
+}
+
+type bookingReadHookTx struct {
+	appointment.BookingScheduleTx
+	afterRead func()
+}
+
+func (tx bookingReadHookTx) ListScheduled(ctx context.Context, professionalID uuid.UUID, from, to time.Time) ([]*appointment.Appointment, error) {
+	rows, err := tx.BookingScheduleTx.ListScheduled(ctx, professionalID, from, to)
+	if err == nil {
+		tx.afterRead()
+	}
+	return rows, err
 }
 
 type refusedBookingWrite struct {
@@ -1141,7 +1172,7 @@ type refusedBookingWrite struct {
 	err error
 }
 
-func (db refusedBookingWrite) Transaction(context.Context, func(repositories.DBClient) error) error {
+func (db refusedBookingWrite) TransactionWithOptions(context.Context, *sql.TxOptions, func(repositories.DBClient) error) error {
 	return db.err
 }
 
@@ -1166,6 +1197,10 @@ func TestRouter_HandlesBookingStorageErrors(t *testing.T) {
 		{"temporarily unavailable", "unavailable", fmt.Errorf("%s: %w", private, context.DeadlineExceeded), 503},
 		{"unexpected write error", "internal_error", errors.New(private), 500},
 		{"temporary PostgreSQL error", "unavailable", fmt.Errorf("write appointment: %w", &pgconn.PgError{Code: "57P03", Message: private}), 503},
+		{"PostgreSQL guard unavailable", "unavailable", &pgconn.PgError{Code: "55P03", Message: private}, 503},
+		{"PostgreSQL guard deadlock", "unavailable", &pgconn.PgError{Code: "40P01", Message: private}, 503},
+		{"PostgreSQL guard serialization failure", "unavailable", &pgconn.PgError{Code: "40001", Message: private}, 503},
+		{"PostgreSQL guard query canceled", "unavailable", &pgconn.PgError{Code: "57014", Message: private}, 503},
 		{"PostgreSQL connection lost after write", "unavailable", fmt.Errorf("%s: %w", private, io.ErrUnexpectedEOF), 503},
 		{"PostgreSQL connection retries exhausted", "unavailable", fmt.Errorf("%s: %w", private, driver.ErrBadConn), 503},
 		{"permanent PostgreSQL error", "internal_error", fmt.Errorf("write appointment: %w", &pgconn.PgError{Code: "23503", Message: private}), 500},

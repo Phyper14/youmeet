@@ -68,7 +68,7 @@ func run(ctx context.Context, listen func(context.Context) (net.Listener, error)
 
 	// Serviços
 	authService := services.NewAuthService(userRepo, repositories.NewSessionRepository(db), time.Now)
-	bookingService := services.NewBookingService(appointmentRepo, serviceRepo, professionalRepo, repositories.NewAvailabilityRepository(db), time.Now)
+	bookingService := services.NewBookingService(appointmentRepo, serviceRepo, professionalRepo, repositories.NewAvailabilityRepository(db), appointmentRepo, time.Now)
 
 	providerService := services.NewProviderService(professionalRepo, serviceRepo)
 
