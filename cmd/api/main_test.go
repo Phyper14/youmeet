@@ -67,7 +67,7 @@ func accountTestDB(t *testing.T) repositories.DBClient {
 func accountTestRouter(db repositories.DBClient) *gin.Engine {
 	authService := services.NewAuthService(repositories.NewUserRepository(db), repositories.NewSessionRepository(db), time.Now)
 	bookingService := testBookingService(db, time.Now)
-	return newRouter(authService, bookingService, nil)
+	return newRouter(authService, bookingService, nil, nil)
 }
 
 func callRoute(router http.Handler, method, path, body string) *httptest.ResponseRecorder {
@@ -300,7 +300,7 @@ func TestRouter_LoginIssuesDurableSession(t *testing.T) {
 	accountRepo := repositories.NewUserRepository(db)
 	sessionRepo := repositories.NewSessionRepository(db)
 	firstService := services.NewAuthService(accountRepo, sessionRepo, func() time.Time { return now })
-	loginRouter := newRouter(firstService, nil, nil)
+	loginRouter := newRouter(firstService, nil, nil, nil)
 	request := `{"email":"durable@example.test","password":"` + registrationPassword + `"}`
 	response := callRoute(loginRouter, http.MethodPost, "/auth/login", request)
 	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
@@ -426,7 +426,7 @@ func TestRouter_ValidatesLoginAndRedactsFailures(t *testing.T) {
 func customerTestRouter(accountDB, sessionDB, bookingDB repositories.DBClient, now func() time.Time) *gin.Engine {
 	authService := services.NewAuthService(repositories.NewUserRepository(accountDB), repositories.NewSessionRepository(sessionDB), now)
 	bookingService := testBookingService(bookingDB, now)
-	return newRouter(authService, bookingService, nil)
+	return newRouter(authService, bookingService, nil, nil)
 }
 
 func callCustomerList(router http.Handler, clientID uuid.UUID, headers ...string) *httptest.ResponseRecorder {
@@ -1137,7 +1137,7 @@ func TestRouter_RejectsLegacyAndInvalidBookingRequests(t *testing.T) {
 		bookingService := services.NewBookingService(appointments, repositories.NewServiceRepository(db),
 			repositories.NewProfessionalRepository(db), repositories.NewAvailabilityRepository(db),
 			store, func() time.Time { return now })
-		expiring := newRouter(authService, bookingService, nil)
+		expiring := newRouter(authService, bookingService, nil, nil)
 		requireCustomerError(t, sendBooking(expiring, token, valid), http.StatusConflict, "slot_unavailable", "")
 		bookingRows(t, db, 0, 0)
 	})
@@ -1242,7 +1242,7 @@ const providerServicesPath = "/professionals/me/services"
 func providerTestRouter(db repositories.DBClient, now func() time.Time) *gin.Engine {
 	authService := services.NewAuthService(repositories.NewUserRepository(db), repositories.NewSessionRepository(db), now)
 	providerService := services.NewProviderService(repositories.NewProfessionalRepository(db), repositories.NewServiceRepository(db))
-	return newRouter(authService, testBookingService(db, now), providerService)
+	return newRouter(authService, testBookingService(db, now), providerService, nil)
 }
 
 func createProviderProfile(t *testing.T, db repositories.DBClient, userID uuid.UUID, companyID *uuid.UUID) uuid.UUID {
@@ -1386,8 +1386,13 @@ type providerDenialCase struct {
 
 func providerDenialCases(t *testing.T, db repositories.DBClient) (*gin.Engine, []providerDenialCase) {
 	t.Helper()
+	return providerDenialCasesWithRouter(t, db, providerTestRouter)
+}
+
+func providerDenialCasesWithRouter(t *testing.T, db repositories.DBClient, newFixtureRouter func(repositories.DBClient, func() time.Time) *gin.Engine) (*gin.Engine, []providerDenialCase) {
+	t.Helper()
 	now := bookingClock().Add(-time.Hour)
-	router := providerTestRouter(db, func() time.Time { return now })
+	router := newFixtureRouter(db, func() time.Time { return now })
 
 	const expiredEmail = "provider-expired@example.test"
 	createProviderProfile(t, db, createCustomerFixture(t, db, expiredEmail, "professional"), nil)
@@ -1781,7 +1786,7 @@ func TestRouter_MapsProviderStorageFailures(t *testing.T) {
 			var affected int64
 			failure := providerStorageFailure{DBClient: db, attempts: &attempts, affected: &affected, beforeWrite: tc.beforeWrite, readBack: tc.readBack}
 			providerService := services.NewProviderService(repositories.NewProfessionalRepository(db), repositories.NewServiceRepository(failure))
-			router := newRouter(authService, testBookingService(db, bookingClock), providerService)
+			router := newRouter(authService, testBookingService(db, bookingClock), providerService, nil)
 			const replacement = `{"name":"Updated","description":"Updated details","price":0}`
 			got := providerRequest(router, http.MethodPut, serviceDetailsPath(owned.ID), token, replacement)
 			requireCustomerError(t, got, tc.status, tc.code, "")
@@ -1798,5 +1803,166 @@ func TestRouter_MapsProviderStorageFailures(t *testing.T) {
 			}
 			requireServiceRow(t, db, owned)
 		})
+	}
+}
+
+const weeklyAvailabilityPath = "/professionals/me/availability"
+
+func weeklyAvailabilityTestRouter(db repositories.DBClient, now func() time.Time) *gin.Engine {
+	authService := services.NewAuthService(repositories.NewUserRepository(db), repositories.NewSessionRepository(db), now)
+	provider := services.NewProviderService(repositories.NewProfessionalRepository(db), repositories.NewServiceRepository(db))
+	weekly := services.NewWeeklyAvailabilityService(repositories.NewAvailabilityRepository(db))
+	return newRouter(authService, testBookingService(db, now), provider, weekly)
+}
+
+func decodeWeeklyResponse(t *testing.T, response *httptest.ResponseRecorder) provider_handler.WeeklyAvailability {
+	t.Helper()
+	var week provider_handler.WeeklyAvailability
+	if err := json.Unmarshal(response.Body.Bytes(), &week); response.Code != http.StatusOK || err != nil ||
+		response.Header().Get("Cache-Control") != "no-store" || week.Revision == "" || week.Windows == nil {
+		t.Fatalf("expected a no-store weekly schedule, got %d %s (%v)", response.Code, response.Body, err)
+	}
+	return week
+}
+
+// Live routes default off, require an independent owner, and accept only bounded exact JSON.
+func TestRouter_ProtectsWeeklyAvailability(t *testing.T) {
+	db := bookingTestDB(t)
+	router, denials := providerDenialCasesWithRouter(t, db, weeklyAvailabilityTestRouter)
+	const email = "availability-policy@example.test"
+	owner := createProviderProfile(t, db, createCustomerFixture(t, db, email, "professional"), nil)
+	token := loginCustomerFixture(t, router, email)
+	bookingHours(t, db, owner, "09:00", "11:00")
+	initial := decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, token, ""))
+	const valid = `{"revision":"0","windows":[{"day_of_week":"monday","start_time":"12:00","end_time":"13:00"}]}`
+
+	for _, mode := range []string{"unset", "false"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(liveAvailabilityEnv, "false")
+			if mode == "unset" {
+				if err := os.Unsetenv(liveAvailabilityEnv); err != nil {
+					t.Fatal(err)
+				}
+			}
+			enabled, err := liveAvailabilityEnabled()
+			if err != nil || enabled {
+				t.Fatalf("configuration %s must disable availability: enabled=%v, error=%v", mode, enabled, err)
+			}
+			disabled := providerTestRouter(db, bookingClock)
+			for _, method := range []string{http.MethodGet, http.MethodPut} {
+				if got := providerRequest(disabled, method, weeklyAvailabilityPath, token, valid); got.Code != http.StatusNotFound {
+					t.Errorf("%s on disabled route returned %d, want 404", method, got.Code)
+				}
+			}
+		})
+	}
+	t.Run("invalid_startup", func(t *testing.T) {
+		t.Setenv(liveAvailabilityEnv, "TRUE")
+		err := run(t.Context(), func(context.Context) (net.Listener, error) {
+			t.Error("HTTP listener opened with invalid feature configuration")
+			return nil, net.ErrClosed
+		})
+		if err == nil || !strings.Contains(err.Error(), liveAvailabilityEnv) {
+			t.Fatalf("expected invalid availability configuration, got %v", err)
+		}
+	})
+
+	for _, denied := range denials {
+		t.Run(denied.name, func(t *testing.T) {
+			for _, method := range []string{http.MethodGet, http.MethodPut} {
+				requireCustomerError(t, providerRequest(router, method, weeklyAvailabilityPath, denied.token, valid),
+					denied.status, denied.code, denied.challenge)
+			}
+		})
+	}
+	for name, body := range map[string]string{
+		"malformed":          `{"revision":"0","windows":[`,
+		"invalid_utf8":       strings.Replace(valid, "monday", "\xff", 1),
+		"trailing_document":  valid + `{}`,
+		"missing_revision":   `{"windows":[]}`,
+		"null_revision":      `{"revision":null,"windows":[]}`,
+		"missing_windows":    `{"revision":"0"}`,
+		"null_windows":       `{"revision":"0","windows":null}`,
+		"null_window":        `{"revision":"0","windows":[null]}`,
+		"missing_nested":     `{"revision":"0","windows":[{"day_of_week":"monday","start_time":"09:00"}]}`,
+		"null_nested":        strings.Replace(valid, `"12:00"`, "null", 1),
+		"duplicate_top":      strings.Replace(valid, `"revision":"0"`, `"revision":"0","revision":"0"`, 1),
+		"duplicate_nested":   strings.Replace(valid, `"end_time":"13:00"`, `"end_time":"13:00","end\u005ftime":"13:00"`, 1),
+		"foreign_owner":      strings.Replace(valid, `"revision"`, `"professional_id":"`+uuid.NewString()+`","revision"`, 1),
+		"nested_owner":       strings.Replace(valid, `"day_of_week"`, `"professional_id":"`+uuid.NewString()+`","day_of_week"`, 1),
+		"unknown_nested_key": strings.Replace(valid, `"start_time"`, `"Start_time"`, 1),
+		"oversize":           valid + strings.Repeat(" ", handlers.BodyLimit-len(valid)+1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireCustomerError(t, providerRequest(router, http.MethodPut, weeklyAvailabilityPath, token, body),
+				http.StatusBadRequest, "invalid_request", "")
+		})
+	}
+	current := decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, token, ""))
+	if !reflect.DeepEqual(current, initial) {
+		t.Fatalf("denied or malformed requests changed the stored week: got %+v, want %+v", current, initial)
+	}
+}
+
+// Conditional replacement changes only the caller's week and retains distinct adjacent windows.
+func TestRouter_ReplacesWeeklyAvailability(t *testing.T) {
+	db := bookingTestDB(t)
+	router := weeklyAvailabilityTestRouter(db, bookingClock)
+	const emailA, emailB = "weekly-owner-a@example.test", "weekly-owner-b@example.test"
+	ownerA := createProviderProfile(t, db, createCustomerFixture(t, db, emailA, "professional"), nil)
+	ownerB := createProviderProfile(t, db, createCustomerFixture(t, db, emailB, "professional"), nil)
+	tokenA, tokenB := loginCustomerFixture(t, router, emailA), loginCustomerFixture(t, router, emailB)
+	bookingHours(t, db, ownerA, "09:10", "11:00")
+	seedB := `{"revision":"0","windows":[{"day_of_week":"sunday","start_time":"16:00","end_time":"18:00"}]}`
+	weekB := decodeWeeklyResponse(t, providerRequest(router, http.MethodPut, weeklyAvailabilityPath, tokenB, seedB))
+	var beforeB []appointment.Availability
+	if err := db.Find(&beforeB, "professional_id = ?", ownerB); err != nil || len(beforeB) != 1 {
+		t.Fatalf("expected one stored window for owner B: %v (%v)", beforeB, err)
+	}
+
+	weekA := decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, tokenA, ""))
+	wantInitial := []provider_handler.WeeklyAvailabilityWindow{{DayOfWeek: "monday", StartTime: "09:10", EndTime: "11:00"}}
+	if weekA.Revision != "0" || !slices.Equal(weekA.Windows, wantInitial) {
+		t.Fatalf("expected only owner A's initial schedule, got %+v", weekA)
+	}
+	const editA = `{"revision":"0","windows":[{"day_of_week":"sunday","start_time":"22:00","end_time":"24:00"},{"day_of_week":"monday","start_time":"11:01","end_time":"12:00"},{"day_of_week":"monday","start_time":"09:01","end_time":"11:01"}]}`
+	saved := decodeWeeklyResponse(t, providerRequest(router, http.MethodPut, weeklyAvailabilityPath, tokenA, editA))
+	revision, err := uuid.Parse(saved.Revision)
+	want := []provider_handler.WeeklyAvailabilityWindow{
+		{DayOfWeek: "monday", StartTime: "09:01", EndTime: "11:01"},
+		{DayOfWeek: "monday", StartTime: "11:01", EndTime: "12:00"},
+		{DayOfWeek: "sunday", StartTime: "22:00", EndTime: "24:00"},
+	}
+	if err != nil || revision.Version() != 4 || revision.String() != saved.Revision || !slices.Equal(saved.Windows, want) {
+		t.Fatalf("expected a fresh canonical revision and sorted distinct windows, got %+v (%v)", saved, err)
+	}
+	requireCustomerError(t, providerRequest(router, http.MethodPut, weeklyAvailabilityPath, tokenA, editA),
+		http.StatusConflict, "schedule_revision_conflict", "")
+
+	var tooMany []string
+	for i := range 29 {
+		tooMany = append(tooMany, fmt.Sprintf(`{"day_of_week":"monday","start_time":"08:%02d","end_time":"08:%02d"}`, i, i+1))
+	}
+	for name, windows := range map[string]string{
+		"overlap":      `[{"day_of_week":"monday","start_time":"01:00","end_time":"04:00"},{"day_of_week":"monday","start_time":"03:00","end_time":"04:00"}]`,
+		"bad_midnight": `[{"day_of_week":"monday","start_time":"24:00","end_time":"24:00"}]`,
+		"bad_weekday":  `[{"day_of_week":"Monday","start_time":"09:00","end_time":"10:00"}]`,
+		"too_many":     "[" + strings.Join(tooMany, ",") + "]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			edit := fmt.Sprintf(`{"revision":%q,"windows":%s}`, saved.Revision, windows)
+			requireCustomerError(t, providerRequest(router, http.MethodPut, weeklyAvailabilityPath, tokenA, edit),
+				http.StatusBadRequest, "invalid_request", "")
+		})
+	}
+	currentA := decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, tokenA, ""))
+	if !reflect.DeepEqual(currentA, saved) {
+		t.Fatalf("failed replacements changed owner A's stored schedule, got %+v, want %+v", currentA, saved)
+	}
+	currentB := decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, tokenB, ""))
+	var afterB []appointment.Availability
+	if err := db.Find(&afterB, "professional_id = ?", ownerB); err != nil ||
+		!reflect.DeepEqual(currentB, weekB) || !reflect.DeepEqual(afterB, beforeB) {
+		t.Fatalf("owner A changed B's hours or revision: got %+v, rows %+v (%v)", currentB, afterB, err)
 	}
 }

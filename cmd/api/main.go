@@ -48,7 +48,25 @@ func main() {
 	}
 }
 
+const liveAvailabilityEnv = "YOUMEET_LIVE_AVAILABILITY_EDITS"
+
+func liveAvailabilityEnabled() (bool, error) {
+	value, set := os.LookupEnv(liveAvailabilityEnv)
+	switch {
+	case !set || value == "false":
+		return false, nil
+	case value == "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false", liveAvailabilityEnv)
+	}
+}
+
 func run(ctx context.Context, listen func(context.Context) (net.Listener, error)) error {
+	liveAvailability, err := liveAvailabilityEnabled()
+	if err != nil {
+		return err
+	}
 	startup, stopStartup := context.WithTimeout(ctx, 30*time.Second)
 	defer stopStartup()
 	db, err := database.NewDBClient(startup)
@@ -68,16 +86,21 @@ func run(ctx context.Context, listen func(context.Context) (net.Listener, error)
 
 	// Serviços
 	authService := services.NewAuthService(userRepo, repositories.NewSessionRepository(db), time.Now)
-	bookingService := services.NewBookingService(appointmentRepo, serviceRepo, professionalRepo, repositories.NewAvailabilityRepository(db), appointmentRepo, time.Now)
+	availabilityRepo := repositories.NewAvailabilityRepository(db)
+	bookingService := services.NewBookingService(appointmentRepo, serviceRepo, professionalRepo, availabilityRepo, appointmentRepo, time.Now)
 
 	providerService := services.NewProviderService(professionalRepo, serviceRepo)
+	var weeklyAvailability *services.WeeklyAvailabilityService
+	if liveAvailability {
+		weeklyAvailability = services.NewWeeklyAvailabilityService(availabilityRepo)
+	}
 
 	listener, err := listen(startup)
 	if err != nil {
 		return errors.Join(fmt.Errorf("listen for HTTP: %w", err), db.Close())
 	}
 	stopStartup()
-	return serveHTTP(ctx, newHTTPServer(newRouter(authService, bookingService, providerService)), listener, db.Close)
+	return serveHTTP(ctx, newHTTPServer(newRouter(authService, bookingService, providerService, weeklyAvailability)), listener, db.Close)
 }
 
 func migrate(db repositories.DBClient) error {
@@ -128,7 +151,7 @@ func serveHTTP(ctx context.Context, server *http.Server, listener net.Listener, 
 	}
 }
 
-func newRouter(authService *services.AuthService, bookingService *services.BookingService, providerService *services.ProviderService) *gin.Engine {
+func newRouter(authService *services.AuthService, bookingService *services.BookingService, providerService *services.ProviderService, weeklyAvailability *services.WeeklyAvailabilityService) *gin.Engine {
 	// Handlers
 	authHandler := auth_handler.NewHandler(authService)
 	appointmentHandler := appointment_handler.NewHandler(bookingService)
@@ -160,6 +183,11 @@ func newRouter(authService *services.AuthService, bookingService *services.Booki
 		r.GET("/professionals/me/services", authHandler.RequireProfessional("listOwnServices"), providerHandler.ListOwnServices)
 		r.POST("/professionals/me/services", authHandler.RequireProfessional("createOwnService"), providerHandler.CreateOwnService)
 		r.PUT("/professionals/me/services/:serviceId/details", authHandler.RequireProfessional("replaceOwnServiceDetails"), providerHandler.ReplaceOwnServiceDetails)
+		if weeklyAvailability != nil {
+			weeklyHandler := provider_handler.NewWeeklyAvailabilityHandler(providerHandler, weeklyAvailability)
+			r.GET("/professionals/me/availability", authHandler.RequireProfessional("getOwnWeeklyAvailability"), weeklyHandler.GetOwnWeeklyAvailability)
+			r.PUT("/professionals/me/availability", authHandler.RequireProfessional("replaceOwnWeeklyAvailability"), weeklyHandler.ReplaceOwnWeeklyAvailability)
+		}
 	}
 
 	r.GET("/health-check/liveness", getLiveness)

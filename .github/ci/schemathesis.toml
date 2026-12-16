@@ -25,3 +25,8 @@ checks.positive_data_acceptance.expected-statuses = ["2XX", "3XX", 400, 401, 403
 [[operations]]
 include-operation-id = "replaceOwnServiceDetails"
 checks.positive_data_acceptance.expected-statuses = ["2XX", "3XX", 400, 401, 403, 404, 409, 429, "5XX"]
+
+# Generated dates and revisions cannot express interval relationships or the current revision.
+[[operations]]
+include-operation-id = "replaceOwnWeeklyAvailability"
+checks.positive_data_acceptance.expected-statuses = ["2XX", "3XX", 400, 401, 403, 404, 409, 429, "5XX"]

@@ -32,11 +32,16 @@ type ErrorResponse struct {
 	RequestID string `json:"request_id"`
 }
 
-func DecodeJSON(c *gin.Context, dst interface{}, fields ...string) error {
+func DecodeJSON(c *gin.Context, dst any, fields ...string) error {
 	buf, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, BodyLimit))
 	if err != nil {
 		return err
 	}
+	return DecodeJSONObject(buf, dst, fields...)
+}
+
+// DecodeJSONObject validates the exact JSON keys before binding.
+func DecodeJSONObject(buf []byte, dst any, fields ...string) error {
 	if !utf8.Valid(buf) {
 		return errors.New("invalid JSON encoding")
 	}
