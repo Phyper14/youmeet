@@ -96,9 +96,10 @@ ativação se precisar corrigir os dados.
 
 ## Configurar horários de um profissional independente
 
-Os horários semanais continuam sob controle do operador. O serviço criado pela
-API usa os horários do perfil. Sem horários cadastrados, a consulta do cliente
-retorna `start_times: []`.
+Os horários semanais do perfil se aplicam a todos os serviços do profissional.
+Sem horários cadastrados, a consulta do cliente retorna `start_times: []`.
+A edição pela API vem desativada. Durante a fase legada, o operador pode
+provisionar horários com os agendamentos suspensos.
 
 Cadastre uma linha em `availabilities` para cada intervalo semanal. Informe o
 dia da semana em inglês minúsculo, por exemplo, `monday`, e horários UTC no
@@ -135,6 +136,48 @@ with sqlite3.connect(path) as db:
         raise ValueError("Profissional independente não encontrado")
 PYTHON
 ```
+
+### Editar horários semanais pela API
+
+Com `YOUMEET_LIVE_AVAILABILITY_EDITS=true`, use o token do profissional
+independente para consultar e substituir os próprios horários em
+`/professionals/me/availability`. O GET retorna a revisão e os períodos
+semanais em UTC. O PUT envia essa revisão e todos os períodos que devem
+permanecer. Uma lista vazia fecha a semana para novas reservas. A alteração
+preserva agendamentos já confirmados, mesmo fora dos novos horários.
+
+Se outro editor tiver alterado os horários, a API retorna
+`409 schedule_revision_conflict`. Consulte a semana atual antes de editar
+novamente. Em caso de falha temporária ou confirmação incerta, consulte a
+revisão antes de tentar de novo.
+
+### Ativar e reverter a edição ao vivo
+
+1. Faça backup. Verifique UUIDs canônicos no SQLite e revise os horários
+   existentes. A semana deve conter até 28 períodos válidos e sem
+   sobreposição. Valide a migração em uma cópia isolada com agendamentos
+   existentes e mantenha a edição desativada na primeira implantação.
+2. Pause novos agendamentos e alterações de horário. Aguarde as transações em
+   andamento. Implante em todas as instâncias a versão que usa a mesma
+   proteção transacional para agendamentos e alterações de horário.
+3. Retire as versões antigas e desative os caminhos de gravação por SQL
+   direto. Revogue permissões de gravação dos operadores no PostgreSQL e
+   restrinja o acesso de gravação ao arquivo SQLite. Após a ativação, use o
+   PUT da API também para correções de horário.
+4. Verifique o esquema e a versão em todas as instâncias, e confirme as
+   verificações de concorrência no SQLite e no PostgreSQL. Registre o valor
+   esperado de `YOUMEET_LIVE_AVAILABILITY_EDITS` na configuração da implantação.
+   Antes de retomar os agendamentos, use um profissional independente de teste
+   para confirmar 404 no GET e no PUT em cada instância. Só então habilite a
+   edição e confirme em cada instância que o GET desse profissional retorna
+   200 com `Cache-Control: no-store`.
+
+Para reverter, desative a edição em todas as instâncias, aguarde as
+alterações em andamento e confirme novamente 404 para os dois métodos.
+Mantenha a versão que usa a proteção transacional e
+a tabela de controle. Se precisar voltar a uma versão antiga, pause os
+agendamentos e as alterações de horário antes de retornar a ela e mantenha a
+edição desativada. Horários e agendamentos confirmados continuam registrados.
 
 ### Consultar horários disponíveis
 

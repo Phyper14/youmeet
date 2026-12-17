@@ -3,6 +3,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -43,9 +44,13 @@ func (c *gormClient) WithContext(ctx context.Context) repositories.DBClient {
 }
 
 func (c *gormClient) Transaction(ctx context.Context, run func(repositories.DBClient) error) error {
+	return c.TransactionWithOptions(ctx, nil, run)
+}
+
+func (c *gormClient) TransactionWithOptions(ctx context.Context, opts *sql.TxOptions, run func(repositories.DBClient) error) error {
 	err := c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return run(&gormClient{db: tx})
-	})
+	}, opts)
 	if err != nil {
 		return fmt.Errorf("database transaction: %w", err)
 	}

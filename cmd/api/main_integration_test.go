@@ -4,17 +4,24 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mattn/go-sqlite3"
 
 	"youmeet/internal/adapters/handlers/appointment_handler"
 	"youmeet/internal/adapters/handlers/provider_handler"
@@ -27,6 +34,15 @@ import (
 )
 
 func bookingIntegrationPools(t *testing.T, engine string) (repositories.DBClient, repositories.DBClient) {
+	t.Helper()
+	first, second := openBookingIntegrationPools(t, engine)
+	if err := migrate(first); err != nil {
+		t.Fatal(err)
+	}
+	return first, second
+}
+
+func openBookingIntegrationPools(t *testing.T, engine string) (repositories.DBClient, repositories.DBClient) {
 	t.Helper()
 	open, address := database.NewSQLiteClient, filepath.Join(t.TempDir(), "booking.db")
 	if engine == "postgres" {
@@ -44,11 +60,126 @@ func bookingIntegrationPools(t *testing.T, engine string) (repositories.DBClient
 		})
 		return db
 	}
-	first := connect()
-	if err := migrate(first); err != nil {
-		t.Fatal(err)
+	return connect(), connect()
+}
+
+// Additive startup preserves booking data while independent pools contend for the same guard.
+func TestScheduleGuard_UpgradesAndSerializes(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			first, second := openBookingIntegrationPools(t, engine)
+			if err := first.AutoMigrate(&appointment.Availability{}, &appointment.Appointment{}, &appointment.Claim{}); err != nil {
+				t.Fatal(err)
+			}
+			professionalID := uuid.New()
+			start := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+			legacy := appointment.Appointment{ID: uuid.New(), ProfessionalID: professionalID, ClientID: uuid.New(), ServiceID: uuid.New(),
+				StartTime: start, EndTime: start.Add(15 * time.Minute), Status: "scheduled"}
+			claimed := legacy
+			claimed.ID, claimed.StartTime, claimed.EndTime = uuid.New(), legacy.EndTime, legacy.EndTime.Add(15*time.Minute)
+			hour := appointment.Availability{ID: uuid.New(), ProfessionalID: professionalID, DayOfWeek: "monday", StartTime: "09:00", EndTime: "10:00"}
+			claim := appointment.Claim{ProfessionalID: professionalID, BucketStartUnix: claimed.StartTime.Unix(), AppointmentID: claimed.ID}
+			for _, row := range []any{&hour, &legacy, &claimed, &claim} {
+				if err := first.Create(row); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			type scheduleRows struct {
+				hours        []appointment.Availability
+				appointments []appointment.Appointment
+				claims       []appointment.Claim
+			}
+			readRows := func() scheduleRows {
+				t.Helper()
+				var result scheduleRows
+				if err := first.FindIDPage(&result.hours, 10); err != nil {
+					t.Fatal(err)
+				}
+				if err := first.FindIDPage(&result.appointments, 10); err != nil {
+					t.Fatal(err)
+				}
+				if err := first.Find(&result.claims); err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			before := readRows()
+			for range 2 {
+				if err := migrate(first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := readRows(); !reflect.DeepEqual(got, before) {
+				t.Fatalf("upgrade changed existing schedule, appointments or claims: got %+v, want %+v", got, before)
+			}
+
+			for _, phase := range []string{"first_use", "existing_guard"} {
+				t.Run(phase, func(t *testing.T) {
+					checkGuardContention(t, engine, first, second, professionalID)
+				})
+			}
+		})
 	}
-	return first, connect()
+}
+
+func checkGuardContention(t *testing.T, engine string, first, second repositories.DBClient, professionalID uuid.UUID) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	held := make(chan struct{})
+	release := make(chan struct{}, 1)
+	defer close(release)
+	holderResult := make(chan error, 1)
+	go func() {
+		holderResult <- repositories.WithProfessionalScheduleWrite(ctx, first, professionalID, func(repositories.DBClient) error {
+			close(held)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-holderResult:
+		t.Fatalf("first writer failed to acquire guard: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	noop := func(repositories.DBClient) error { return nil }
+	if engine == "postgres" {
+		if err := repositories.WithProfessionalScheduleWrite(ctx, second, uuid.New(), noop); err != nil {
+			t.Fatalf("different professional should proceed while first guard is held: %v", err)
+		}
+	}
+	contenderCtx, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	entered := false
+	err := repositories.WithProfessionalScheduleWrite(contenderCtx, second, professionalID, func(repositories.DBClient) error {
+		entered = true
+		return nil
+	})
+	if entered {
+		t.Fatal("second writer entered before the first released the guard")
+	}
+	if engine == "sqlite" {
+		var busy sqlite3.Error
+		if !errors.As(err, &busy) || (busy.Code != sqlite3.ErrBusy && busy.Code != sqlite3.ErrLocked) {
+			t.Fatalf("expected SQLite busy or locked, got %v", err)
+		}
+	} else if !errors.Is(err, appointment.ErrScheduleTemporarilyUnavailable) {
+		t.Fatalf("expected PostgreSQL temporary schedule error, got %v", err)
+	}
+	release <- struct{}{}
+	if err := <-holderResult; err != nil {
+		t.Fatalf("first writer failed to commit: %v", err)
+	}
+	if err := repositories.WithProfessionalScheduleWrite(ctx, second, professionalID, noop); err != nil {
+		t.Fatalf("next writer failed after guard release: %v", err)
+	}
 }
 
 type simultaneousBookingWrite struct {
@@ -56,11 +187,11 @@ type simultaneousBookingWrite struct {
 	beforeWrite func(context.Context) error
 }
 
-func (db simultaneousBookingWrite) Transaction(ctx context.Context, run func(repositories.DBClient) error) error {
+func (db simultaneousBookingWrite) TransactionWithOptions(ctx context.Context, opts *sql.TxOptions, run func(repositories.DBClient) error) error {
 	if err := db.beforeWrite(ctx); err != nil {
 		return err
 	}
-	return db.DBClient.Transaction(ctx, run)
+	return db.DBClient.TransactionWithOptions(ctx, opts, run)
 }
 
 // Competing customers and services share the professional's occupied buckets across database pools.
@@ -151,6 +282,10 @@ func TestRouter_RejectsLegacyAppointmentOverlap(t *testing.T) {
 			if err := db.Create(&legacy); err != nil {
 				t.Fatal(err)
 			}
+			var before appointment.Appointment
+			if err := db.First(&before, "id = ?", legacy.ID); err != nil {
+				t.Fatal(err)
+			}
 			listed := requestAvailability(router, availabilityRoute(pro.String(), svc.String(), "?date=2026-12-07"), token)
 			var slots appointment_handler.AvailableSlotsResponse
 			if err := json.Unmarshal(listed.Body.Bytes(), &slots); err != nil || listed.Code != 200 ||
@@ -159,6 +294,13 @@ func TestRouter_RejectsLegacyAppointmentOverlap(t *testing.T) {
 			}
 			requireCustomerError(t, sendBooking(router, token, bookingBody(pro, svc, "2026-12-07T09:15:00Z")), 409, "slot_unavailable", "")
 			bookingRows(t, db, 1, 0)
+			var after appointment.Appointment
+			if err := db.First(&after, "id = ?", legacy.ID); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(after, before) {
+				t.Fatalf("legacy appointment changed: got %+v, want %+v", after, before)
+			}
 		})
 	}
 }
@@ -269,6 +411,255 @@ func TestRouter_ProviderServiceLifecycleOnBothDatabases(t *testing.T) {
 			}
 			if saved := checkReservation(); saved != original {
 				t.Fatalf("details replacement changed the appointment: got %+v, want %+v", saved, original)
+			}
+		})
+	}
+}
+
+type scheduleCommitBarrier struct {
+	repositories.DBClient
+	beforeCommit func(context.Context) error
+}
+
+func (db scheduleCommitBarrier) TransactionWithOptions(ctx context.Context, opts *sql.TxOptions, run func(repositories.DBClient) error) error {
+	return db.DBClient.TransactionWithOptions(ctx, opts, func(tx repositories.DBClient) error {
+		if err := run(tx); err != nil {
+			return err
+		}
+		return db.beforeCommit(ctx)
+	})
+}
+
+type liveScheduleFixture struct {
+	professionalID uuid.UUID
+	serviceID      uuid.UUID
+	customerID     uuid.UUID
+	customerToken  string
+	providerToken  string
+	booking        string
+}
+
+func newLiveScheduleFixture(t *testing.T, db repositories.DBClient, router http.Handler) liveScheduleFixture {
+	t.Helper()
+	const providerEmail, customerEmail = "weekly-owner@example.test", "weekly-booker@example.test"
+	accountID := createCustomerFixture(t, db, providerEmail, "professional")
+	professionalID := createProviderProfile(t, db, accountID, nil)
+	serviceID := uuid.New()
+	if err := db.Create(&service.Service{
+		ID: serviceID, Name: "Weekly schedule service", Duration: 30, IndependentProfessionalID: &professionalID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bookingHours(t, db, professionalID, "09:00", "10:00")
+	customerID := createCustomerFixture(t, db, customerEmail, "client")
+	return liveScheduleFixture{
+		professionalID: professionalID, serviceID: serviceID, customerID: customerID,
+		customerToken: loginCustomerFixture(t, router, customerEmail),
+		providerToken: loginCustomerFixture(t, router, providerEmail),
+		booking:       bookingBody(professionalID, serviceID, "2026-12-07T09:00:00Z"),
+	}
+}
+
+func replaceIntegrationWeek(router http.Handler, token, revision, start, end string) *httptest.ResponseRecorder {
+	body := fmt.Sprintf(`{"revision":%q,"windows":[{"day_of_week":"monday","start_time":%q,"end_time":%q}]}`, revision, start, end)
+	return providerRequest(router, http.MethodPut, weeklyAvailabilityPath, token, body)
+}
+
+func awaitScheduleRace[T any](t *testing.T, name string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case result := <-ch:
+		return result
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for %s", name)
+		var zero T
+		return zero
+	}
+}
+
+type bookedScheduleRows struct {
+	appointments []appointment.Appointment
+	claims       []appointment.Claim
+}
+
+func readBookedScheduleRows(t *testing.T, db repositories.DBClient) bookedScheduleRows {
+	t.Helper()
+	var rows bookedScheduleRows
+	if err := db.FindIDPage(&rows.appointments, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Find(&rows.claims); err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(rows.claims, func(a, b appointment.Claim) int {
+		return cmp.Compare(a.BucketStartUnix, b.BucketStartUnix)
+	})
+	return rows
+}
+
+// A winning edit changes the next booking decision, while a winning booking keeps its claim.
+func TestRouter_LiveAvailabilityBookingOrderings(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			for _, order := range []string{"booking_first", "edit_first"} {
+				t.Run(order, func(t *testing.T) {
+					db, other := bookingIntegrationPools(t, engine)
+					router := weeklyAvailabilityTestRouter(db, bookingClock)
+					fixture := newLiveScheduleFixture(t, db, router)
+					path := availabilityRoute(fixture.professionalID.String(), fixture.serviceID.String(), "?date=2026-12-07")
+					old := requestAvailability(router, path, fixture.customerToken)
+					var advertised appointment_handler.AvailableSlotsResponse
+					start := bookingClock().Add(time.Hour)
+					if err := json.Unmarshal(old.Body.Bytes(), &advertised); old.Code != http.StatusOK || err != nil ||
+						!slices.ContainsFunc(advertised.StartTimes, start.Equal) {
+						t.Fatalf("old availability did not advertise the requested start: %d %s (%v)", old.Code, old.Body, err)
+					}
+					revision := decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, fixture.providerToken, "")).Revision
+
+					winnerHeld, loserReached := make(chan struct{}), make(chan struct{})
+					releaseWinner, releaseLoser := make(chan struct{}), make(chan struct{})
+					allowCommit := sync.OnceFunc(func() { close(releaseWinner) })
+					allowWrite := sync.OnceFunc(func() { close(releaseLoser) })
+					defer allowCommit()
+					defer allowWrite()
+					wait := func(ctx context.Context, reached chan<- struct{}, release <-chan struct{}) error {
+						close(reached)
+						select {
+						case <-release:
+							return nil
+						case <-ctx.Done():
+							return fmt.Errorf("wait for race barrier: %w", ctx.Err())
+						}
+					}
+					winner := weeklyAvailabilityTestRouter(scheduleCommitBarrier{db, func(ctx context.Context) error {
+						return wait(ctx, winnerHeld, releaseWinner)
+					}}, bookingClock)
+					loser := weeklyAvailabilityTestRouter(simultaneousBookingWrite{other, func(ctx context.Context) error {
+						return wait(ctx, loserReached, releaseLoser)
+					}}, bookingClock)
+					book := func(router http.Handler) *httptest.ResponseRecorder {
+						return sendBooking(router, fixture.customerToken, fixture.booking)
+					}
+					edit := func(router http.Handler) *httptest.ResponseRecorder {
+						return replaceIntegrationWeek(router, fixture.providerToken, revision, "11:00", "12:00")
+					}
+					first, second := book, edit
+					if order == "edit_first" {
+						first, second = edit, book
+					}
+					firstResult, secondResult := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+					go func() { firstResult <- first(winner) }()
+					awaitScheduleRace(t, "winner holding the guard", winnerHeld)
+					go func() { secondResult <- second(loser) }()
+					awaitScheduleRace(t, "loser reaching the guard", loserReached)
+					// Leave the losing request at transaction entry until the winner commits.
+					allowCommit()
+					winningResponse := awaitScheduleRace(t, "winning response", firstResult)
+					before := readBookedScheduleRows(t, db)
+					allowWrite()
+					losingResponse := awaitScheduleRace(t, "losing response", secondResult)
+
+					edited := winningResponse
+					if order == "booking_first" {
+						edited = losingResponse
+						var booked appointment.Appointment
+						if err := json.Unmarshal(winningResponse.Body.Bytes(), &booked); winningResponse.Code != http.StatusCreated || err != nil ||
+							len(before.appointments) != 1 || before.appointments[0].ID != booked.ID ||
+							booked.ClientID != fixture.customerID || booked.ProfessionalID != fixture.professionalID ||
+							booked.ServiceID != fixture.serviceID || !booked.StartTime.Equal(start) ||
+							!booked.EndTime.Equal(start.Add(30*time.Minute)) || booked.Status != "scheduled" ||
+							!slices.Equal(before.claims, []appointment.Claim{
+								{ProfessionalID: fixture.professionalID, AppointmentID: booked.ID, BucketStartUnix: start.Unix()},
+								{ProfessionalID: fixture.professionalID, AppointmentID: booked.ID, BucketStartUnix: start.Add(15 * time.Minute).Unix()},
+							}) {
+							t.Fatalf("expected first booking and its claims, got %d %s, stored %+v (%v)", winningResponse.Code, winningResponse.Body, before, err)
+						}
+					} else {
+						requireCustomerError(t, losingResponse, http.StatusConflict, "slot_unavailable", "")
+						bookingRows(t, db, 0, 0)
+					}
+					updated := decodeWeeklyResponse(t, edited)
+					stored := decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, fixture.providerToken, ""))
+					if updated.Revision == revision || !reflect.DeepEqual(stored, updated) ||
+						!slices.Equal(stored.Windows, []provider_handler.WeeklyAvailabilityWindow{{DayOfWeek: "monday", StartTime: "11:00", EndTime: "12:00"}}) {
+						t.Fatalf("expected edited hours and new revision, got response %+v and stored %+v", updated, stored)
+					}
+					if after := readBookedScheduleRows(t, db); !reflect.DeepEqual(after, before) {
+						t.Fatalf("losing request changed appointments or claims: before %+v, after %+v", before, after)
+					}
+					if order == "booking_first" {
+						decodeWeeklyResponse(t, replaceIntegrationWeek(router, fixture.providerToken, updated.Revision, "09:00", "10:00"))
+						requireCustomerError(t, book(router), http.StatusConflict, "slot_unavailable", "")
+						if after := readBookedScheduleRows(t, db); !reflect.DeepEqual(after, before) {
+							t.Fatalf("reopening hours changed appointments or claims: before %+v, after %+v", before, after)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// Contention fails within the request budget without replaying or changing schedule data.
+func TestRouter_LiveAvailabilityLockBudget(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db, locker := bookingIntegrationPools(t, engine)
+			router := weeklyAvailabilityTestRouter(db, bookingClock)
+			fixture := newLiveScheduleFixture(t, db, router)
+			foreignID, _ := createAvailabilityOffering(t, db, nil, 30)
+			bookingHours(t, db, foreignID, "13:00", "14:00")
+			readWeek := func() provider_handler.WeeklyAvailability {
+				return decodeWeeklyResponse(t, providerRequest(router, http.MethodGet, weeklyAvailabilityPath, fixture.providerToken, ""))
+			}
+			initial := readWeek()
+			booked := sendBooking(router, fixture.customerToken, fixture.booking)
+			if booked.Code != http.StatusCreated {
+				t.Fatalf("expected initial booking, got %d %s", booked.Code, booked.Body)
+			}
+			initialBookings := readBookedScheduleRows(t, db)
+			readHours := func() []appointment.Availability {
+				t.Helper()
+				var rows []appointment.Availability
+				if err := db.FindIDPage(&rows, 10); err != nil {
+					t.Fatal(err)
+				}
+				return rows
+			}
+			beforeHours := readHours()
+
+			attempts := 0
+			contender := weeklyAvailabilityTestRouter(simultaneousBookingWrite{db, func(context.Context) error {
+				attempts++
+				return nil
+			}}, bookingClock)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var contested *httptest.ResponseRecorder
+			if err := repositories.WithProfessionalScheduleWrite(ctx, locker, fixture.professionalID, func(repositories.DBClient) error {
+				contested = replaceIntegrationWeek(contender, fixture.providerToken, initial.Revision, "11:00", "12:00")
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			failure := requireCustomerError(t, contested, http.StatusServiceUnavailable, "unavailable", "")
+			if attempts != 1 || failure.Message != "Service temporarily unavailable" {
+				t.Fatalf("expected one attempt and a sanitized message, got %d %+v", attempts, failure)
+			}
+			if afterHours := readHours(); !reflect.DeepEqual(afterHours, beforeHours) {
+				t.Fatalf("failed edit changed stored hours: before %+v, after %+v", beforeHours, afterHours)
+			}
+			if afterBookings := readBookedScheduleRows(t, db); !reflect.DeepEqual(afterBookings, initialBookings) {
+				t.Fatalf("failed edit changed bookings: before %+v, after %+v", initialBookings, afterBookings)
+			}
+			current := readWeek()
+			if !reflect.DeepEqual(current, initial) {
+				t.Fatalf("failed edit published a change: before %+v, after %+v", initial, current)
+			}
+			retry := decodeWeeklyResponse(t, replaceIntegrationWeek(router, fixture.providerToken, current.Revision, "11:00", "12:00"))
+			if retry.Revision == current.Revision || !reflect.DeepEqual(retry, readWeek()) ||
+				!slices.Equal(retry.Windows, []provider_handler.WeeklyAvailabilityWindow{{DayOfWeek: "monday", StartTime: "11:00", EndTime: "12:00"}}) {
+				t.Fatalf("explicit retry did not publish the requested hours: %+v", retry)
 			}
 		})
 	}

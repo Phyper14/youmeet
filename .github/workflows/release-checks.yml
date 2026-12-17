@@ -98,8 +98,9 @@ jobs:
           spectral lint api-spec.yaml --ruleset .spectral.yaml --fail-severity warn
           python3 -m openapi_spec_validator --schema 3.1 api-spec.yaml
           swag init -d ./cmd/api,./internal/adapters/handlers,./internal/core/domain/appointment \
-            -g main.go --parseInternal -o "$RUNNER_TEMP/swagger"
+            -g main.go --parseInternal --outputTypes json -o "$RUNNER_TEMP/swagger"
           python3 .github/ci/openapi.py "$RUNNER_TEMP/swagger/swagger.json" "$RUNNER_TEMP/youmeet"
+          python3 -m openapi_spec_validator --schema 2.0 "$RUNNER_TEMP/swagger/swagger.json"
 
       - name: Test with the race detector and enforce 85% coverage
         env:
@@ -116,20 +117,30 @@ jobs:
           YOUMEET_TEST_POSTGRES_DSN: postgres://youmeet_test:youmeet_test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/youmeet_test?sslmode=disable
         run: |
           report="$RUNNER_TEMP/overlap.log"
+          booking_tests=(
+            PreventsOverlappingBookings
+            RejectsLegacyAppointmentOverlap
+            ProviderServiceLifecycleOnBothDatabases
+            LiveAvailabilityBookingOrderings
+            LiveAvailabilityLockBudget
+          )
+          pattern=$(IFS='|'; printf '%s' "${booking_tests[*]}")
           go test -mod=readonly -race -tags=integration -count=5 -v \
-            -run '^TestRouter_(PreventsOverlappingBookings|RejectsLegacyAppointmentOverlap|ProviderServiceLifecycleOnBothDatabases)$' ./cmd/api |
+            -run "^TestRouter_(${pattern})$" ./cmd/api |
             tee "$report"
-          for booking_test in PreventsOverlappingBookings RejectsLegacyAppointmentOverlap ProviderServiceLifecycleOnBothDatabases; do
+          for booking_test in "${booking_tests[@]}"; do
             for engine in sqlite postgres; do
               test "$(grep -Fc -- "--- PASS: TestRouter_$booking_test/$engine " "$report")" -eq 5
             done
           done
 
-      - name: Fuzz the shared JSON decoder
+      - name: Fuzz the shared and nested JSON decoders
         run: |
           for target in FuzzDecodeJSONDoesNotPanic FuzzDecodeJSONContract; do
             go test -mod=readonly -run '^$' -fuzz "^${target}$" -fuzztime=10s -parallel=2 ./internal/adapters/handlers
           done
+          go test -mod=readonly -run '^$' -fuzz '^FuzzWeeklyAvailabilityWindowJSON$' \
+            -fuzztime=10s -parallel=2 ./internal/adapters/handlers/provider_handler
 
       - name: Run public Harness DevKit sensors
         env:
@@ -151,6 +162,9 @@ jobs:
           provider_plan=docs/plans/provider-service-management/plan.md
           bash "$verify/spec-coverage.sh" "$provider_plan" "${test_files[@]}"
           bash "$verify/falsification.sh" docs/plans/provider-service-management/evidence.md "$provider_plan"
+          availability_plan=docs/plans/live-availability-edits/plan.md
+          bash "$verify/spec-coverage.sh" "$availability_plan" "${test_files[@]}"
+          bash "$verify/falsification.sh" docs/plans/live-availability-edits/evidence.md "$availability_plan"
 
       - name: Verify Docker build and SQLite readiness
         run: |
